@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QFormLayout, QDoubleSpinBox, QSpinBox, QComboBox, QGroupBox,
     QSplitter, QScrollArea, QFileDialog, QMessageBox, QFrame, QProgressBar,
-    QApplication, QAbstractSpinBox, QToolButton,
+    QApplication, QAbstractSpinBox,
 )
 
 from .planning import (PlanParams, compute_plan, load_dtm,
@@ -24,8 +24,16 @@ from .planning import (PlanParams, compute_plan, load_dtm,
                        estimate_for_route, polygon_area_m2, MAX_AOI_M2,
                        _pass_altitude, band_pass_altitudes, band_route_altitudes,
                        _LAT_M)
+from .collapsible import CollapsibleSection
 from .geo import from_utm
-from .paperc import PaperCWorker, settings_html, summary_html
+from .paperc import (PaperCWorker, density_cells, geojson, planning_job, summary_html,
+                     waypoint_rows)
+from .paperc_settings import SettingsPanel
+from .paperc_viewer import WHOLE, PartChart, PlanTree
+from .view3d import View3DDialog
+from lidarplan import edit as line_edit
+from lidarplan.export import build_zip
+from lidarplan.pipeline import with_home
 from .version import __version__
 from .route_csv import (_looks_like_wkt, _locate_wkt_column,  # noqa: F401
                         read_route_table, row_segments, write_route_table)
@@ -238,14 +246,14 @@ def _route_pass_pts(route):
 # Per-polygon working state: what each loaded polygon remembers while you work on another.
 _SLOT_FIELDS = ('base_result', 'result', 'survey_route', '_edit_undo', '_edit_redo',
                 '_route_active', '_route_auto_alt', 'loaded_route', '_route_src',
-                '_route_picked', 'paper_plan')
+                '_route_picked', 'paper_plan', '_paper_undo', '_paper_redo', 'home_point')
 
 
 def _empty_slot():
     return {'base_result': None, 'result': None, 'survey_route': [], '_edit_undo': [],
             '_edit_redo': [], '_route_active': False, '_route_auto_alt': False,
             'loaded_route': None, '_route_src': {}, '_route_picked': set(),
-            'paper_plan': None}
+            'paper_plan': None, '_paper_undo': [], '_paper_redo': [], 'home_point': None}
 
 
 def _hr():
@@ -253,38 +261,6 @@ def _hr():
     line.setFrameShape(QFrame.HLine)
     line.setFrameShadow(QFrame.Sunken)
     return line
-
-
-class CollapsibleSection(QWidget):
-    """A disclosure: a click-to-toggle header (▸/▾) over a content area that hides
-    the rarely-touched params so the routine knobs stay uncluttered up top."""
-
-    def __init__(self, title, parent=None):
-        super().__init__(parent)
-        self.toggle = QToolButton()
-        self.toggle.setObjectName('disclosure')
-        self.toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.toggle.setArrowType(Qt.RightArrow)
-        self.toggle.setText(title)
-        self.toggle.setCheckable(True)
-        self.toggle.setChecked(False)
-        self.toggle.setCursor(Qt.PointingHandCursor)
-        self._content = QWidget()
-        self._content.setVisible(False)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(2)
-        lay.addWidget(self.toggle); lay.addWidget(self._content)
-        self.toggle.toggled.connect(self._on_toggle)
-
-    def _on_toggle(self, on):
-        self.toggle.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
-        self._content.setVisible(on)
-
-    def set_content_layout(self, layout):
-        self._content.setLayout(layout)
-
-    def set_expanded(self, on):
-        self.toggle.setChecked(on)
 
 
 class MainWindow(QMainWindow):
@@ -319,6 +295,10 @@ class MainWindow(QMainWindow):
         self._aoi_active = -1            # index of the polygon being worked on
         self._pending_aoi_set = None     # several polygons loaded before a DTM
         self.paper_plan = None           # finished Paper C plan (PaperCPlan) shown now, or None
+        self._paper_undo, self._paper_redo = [], []     # earlier / undone PaperCPlans
+        self.home_point = None           # take-off point (x, y) in the DTM's CRS, or None
+        self._chart_closed = False       # the user closed the chart: don't open it by itself
+        self._view3d = None              # 3-D window, once opened
         self._paper_worker = None        # running PaperCWorker, or None
         self._paper_locked = []          # widgets switched off while it runs
 
@@ -365,6 +345,12 @@ class MainWindow(QMainWindow):
         a_quit = QAction('Quit', self); a_quit.triggered.connect(self.close)
         m.addAction(a_dtm); m.addAction(a_wkt); m.addAction(a_route)
         m.addAction(self.act_save_route)
+        self.act_flight = QAction('Export flight files (.zip)…', self)
+        self.act_flight.triggered.connect(self._export_flight_files)
+        self.act_helios = QAction('Export HELIOS++ surveys…', self)
+        self.act_helios.triggered.connect(self._export_helios)
+        for a in (self.act_flight, self.act_helios):
+            a.setEnabled(False); m.addAction(a)
         m.addSeparator(); m.addAction(a_quit)
 
         # Undo/redo of route edits — keyboard only (Ctrl+Z / Ctrl+Y), no menu. The
@@ -384,7 +370,13 @@ class MainWindow(QMainWindow):
         self.act_profile.setChecked(False)
         self.act_profile.setShortcut('Ctrl+E')
         self.act_profile.toggled.connect(self._toggle_profile)
+        self.act_profile.triggered.connect(lambda on: setattr(self, '_chart_closed', not on))
         mv.addAction(self.act_profile)
+        self.act_3d = QAction('3-D view', self)
+        self.act_3d.setShortcut('Ctrl+3')
+        self.act_3d.setEnabled(False)
+        self.act_3d.triggered.connect(self._open_3d)
+        mv.addAction(self.act_3d)
 
     def _build_body(self):
         top = QSplitter(Qt.Horizontal)
@@ -410,9 +402,14 @@ class MainWindow(QMainWindow):
         outer = QSplitter(Qt.Vertical)
         outer.addWidget(top)
         outer.addWidget(self.profile_panel)
+        self.part_chart = PartChart()                  # the same strip for Paper C plans
+        self.part_chart.setVisible(False)
+        outer.addWidget(self.part_chart)
         outer.setStretchFactor(0, 1)
         outer.setStretchFactor(1, 0)
+        outer.setStretchFactor(2, 0)
         outer.setCollapsible(1, True)                  # drag-collapse the profile
+        outer.setCollapsible(2, True)
         self.body_splitter = outer
         self.setCentralWidget(outer)
 
@@ -472,9 +469,18 @@ class MainWindow(QMainWindow):
 
         self.gb_paper = QGroupBox('③ Paper C settings')
         pl = QVBoxLayout(self.gb_paper)
-        lbl_paper = QLabel(settings_html()); lbl_paper.setTextFormat(Qt.RichText)
-        lbl_paper.setWordWrap(True)
-        pl.addWidget(lbl_paper)
+        self.settings_panel = SettingsPanel()
+        pl.addWidget(self.settings_panel)
+        self.lbl_home = QLabel('Home point: not set'); self.lbl_home.setWordWrap(True)
+        self.lbl_home.setToolTip('Where the drone takes off and lands. Needed for flight files and '
+                                 'for checking the battery time.')
+        home_row = QHBoxLayout()
+        self.btn_home = QPushButton('Set on map'); self.btn_home.setCheckable(True)
+        self.btn_home.clicked.connect(self._pick_home)
+        self.btn_home_clear = QPushButton('Clear')
+        self.btn_home_clear.clicked.connect(lambda: self._set_home(None))
+        home_row.addWidget(self.btn_home); home_row.addWidget(self.btn_home_clear)
+        pl.addWidget(self.lbl_home); pl.addLayout(home_row)
         self.gb_paper.setVisible(False)
         v.addWidget(self.gb_paper)
 
@@ -540,6 +546,20 @@ class MainWindow(QMainWindow):
         self.btn_csv.clicked.connect(self._export_csv)
         el.addWidget(self.btn_geojson); el.addWidget(self.btn_csv)
         v.addWidget(gb_exp)
+        self.gb_exp_paper = QGroupBox('Plan files')
+        xl = QVBoxLayout(self.gb_exp_paper)
+        self.btn_flight = QPushButton('Flight files…')
+        self.btn_flight.setToolTip('One QGroundControl .plan and one JSON per scan, and a KML for '
+                                   'Google Earth. Needs a home point.')
+        self.btn_flight.clicked.connect(self._export_flight_files)
+        self.btn_helios = QPushButton('HELIOS++ surveys…')
+        self.btn_helios.setToolTip('Simulation input: a terrain mesh and one survey per scan.')
+        self.btn_helios.clicked.connect(self._export_helios)
+        self.btn_3d = QPushButton('3-D view'); self.btn_3d.clicked.connect(self._open_3d)
+        for b in (self.btn_3d, self.btn_flight, self.btn_helios):
+            b.setEnabled(False); xl.addWidget(b)
+        self.gb_exp_paper.setVisible(False)
+        v.addWidget(self.gb_exp_paper)
         v.addStretch(1)
 
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(panel)
@@ -593,6 +613,7 @@ class MainWindow(QMainWindow):
         s.setValue('scan/speed', self.sp_speed.value())
         s.setValue('scan/pulse_freq', self.cmb_pulse.currentData())
         s.setValue('window/geometry', self.saveGeometry())
+        self.settings_panel.save(s)
 
     def _load_settings(self):
         s = self._settings()
@@ -606,6 +627,7 @@ class MainWindow(QMainWindow):
         idx = self.cmb_pulse.findData(pf)
         if idx >= 0:
             self.cmb_pulse.setCurrentIndex(idx)           # re-derives the scan freq
+        self.settings_panel.load(s)
         geo = s.value('window/geometry')
         if geo is not None:
             self.restoreGeometry(geo)
@@ -657,6 +679,11 @@ class MainWindow(QMainWindow):
             self.mapview.passEditDelete.connect(self._on_edit_delete)
             self.mapview.passEditGeom.connect(self._on_edit_geom)
             self.mapview.passEditSplit.connect(self._on_edit_split)
+            self.mapview.curveSelected.connect(self._on_curve_selected)
+            self.mapview.curveDragged.connect(self._on_curve_dragged)
+            self.mapview.curveDelete.connect(self._delete_line)
+            self.mapview.curve_preview = self._curve_preview
+            self.mapview.homePicked.connect(self._on_home_picked)
             return self.mapview
         self.mapview = None
         return self._stub('🗺  Map canvas failed to load.\n' + (_MAPVIEW_ERR or ''))
@@ -670,10 +697,18 @@ class MainWindow(QMainWindow):
         self.lbl_summary.setTextFormat(Qt.RichText)
         self.lbl_summary.setWordWrap(True)
         sv.addWidget(title)
-        sv.addWidget(self.lbl_summary); sv.addStretch(1)
+        self.plan_tree = PlanTree()              # scans and lines of a Paper C plan
+        self.plan_tree.setVisible(False)
+        self.plan_tree.selected.connect(self._on_part_selected)
+        self.plan_tree.speedSet.connect(self._set_line_speed)
+        self.plan_tree.liftSet.connect(self._set_line_lift)
+        self.plan_tree.deleteLine.connect(self._delete_line)
+        sv.addWidget(self.plan_tree)
+        sv.addWidget(self.lbl_summary)
+        sv.addStretch(1)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(panel)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # wrap, don't scroll sideways
-        scroll.setMinimumWidth(260)
+        scroll.setMinimumWidth(290)
         return scroll
 
     def _update_workflow(self):
@@ -726,6 +761,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, 'DTM error', str(e)); return
         self.dtm_path = path
+        self.home_point = None; self._show_home_label()
         crs = self.dtm.src.crs
         self.is_geo = crs.is_geographic if crs else True
         w, h = self.dtm.src.width, self.dtm.src.height     # native size (array may be windowed)
@@ -1168,7 +1204,8 @@ class MainWindow(QMainWindow):
             self.mapview.btn_edit.setEnabled(True)
             self.mapview.set_editable_route(self.survey_route)
         elif self.paper_plan is not None:
-            self.mapview.show_scans(self.paper_plan.scans)
+            self._draw_paper()
+        self.mapview.show_home(self.home_point)
 
     def _on_map_focus_toggled(self, on):
         self._render_map(focus=on)
@@ -1179,6 +1216,8 @@ class MainWindow(QMainWindow):
         self.result = None
         self.base_result = None
         self.paper_plan = None
+        self._paper_undo, self._paper_redo = [], []
+        self._sync_paper_tools()
         self.survey_route = []
         self._reset_edit_history()
         self.lbl_summary.setText(self._empty_summary_html())
@@ -1320,8 +1359,10 @@ class MainWindow(QMainWindow):
             if not has and self.paper_plan is None and self.loaded_route:   # uploaded lines waiting here
                 self._show_loaded_passes()
         self._show_summary()
-        self.btn_geojson.setEnabled(has)
-        self.btn_csv.setEnabled(has)
+        self._sync_paper_tools()
+        self._show_home_label()
+        self.btn_geojson.setEnabled(has or self.paper_plan is not None)
+        self.btn_csv.setEnabled(has or self.paper_plan is not None)
         self.act_save_route.setEnabled(has)
         self._refresh_profile()
         self._update_undo_actions()
@@ -1429,6 +1470,7 @@ class MainWindow(QMainWindow):
         self.gb_flight.setVisible(not paper)
         self.gb_scan.setVisible(not paper)
         self.gb_paper.setVisible(paper)
+        self.gb_exp_paper.setVisible(paper or self.paper_plan is not None)
         self._update_compute_button()
 
     def _update_compute_button(self):
@@ -1449,22 +1491,35 @@ class MainWindow(QMainWindow):
     def _start_paper_plan(self):
         """Plan the polygon with lidarplan on a worker thread. What is on screen stays until
         the new plan is ready, and stays for good if planning is cancelled or fails."""
-        if (self._edit_undo or self._route_active or self.loaded_route) and QMessageBox.question(
+        bad = self.settings_panel.problems()
+        if bad:
+            QMessageBox.warning(self, 'Paper C plan', '\n\n'.join(bad))
+            return
+        if (self._edit_undo or self._paper_undo or self._route_active or self.loaded_route) and QMessageBox.question(
                 self, 'Paper C plan',
                 'A finished Paper C plan replaces the route on this polygon, with your edits '
                 'or uploaded lines.\n\nContinue?',
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        w = PaperCWorker(self.dtm_path, self.drawn_polygon, parent=self)
+        self._run_paper_job(
+            planning_job(self.dtm_path, self.drawn_polygon, self.settings_panel.params(), self.home_point),
+            self._on_paper_planned)
+        self.lbl_summary.setText('<i style="color:#8b96a3;">Planning… this can take a few '
+                                 'minutes. You can pan and zoom the map meanwhile.</i>')
+
+    def _run_paper_job(self, job, done):
+        """Run job(progress) -> plan on a worker thread, then done(PaperCPlan) back here. While
+        it runs, everything that could change the plan's input is switched off."""
+        if self._paper_worker is not None:
+            return
+        w = PaperCWorker(job, parent=self)
         w.progress.connect(self._on_paper_progress)
-        w.planned.connect(self._on_paper_planned)
+        w.done.connect(done)
         w.failed.connect(self._on_paper_failed)
         w.cancelled.connect(self._on_paper_cancelled)
         self._paper_worker = w
         self._lock_for_planning()
         self._update_compute_button()
-        self.lbl_summary.setText('<i style="color:#8b96a3;">Planning… this can take a few '
-                                 'minutes. You can pan and zoom the map meanwhile.</i>')
         self._progress.setRange(0, 100); self._progress.setValue(0)
         self._progress.show()
         self.btn_cancel.setEnabled(True); self.btn_cancel.show()
@@ -1475,12 +1530,15 @@ class MainWindow(QMainWindow):
         plan. Panning, zooming and Cancel keep working."""
         m = self.mapview
         things = [self.menu_file, self.act_undo, self.act_redo, self.gb_data, self.gb_aoi,
-                  self.gb_mode, self.gb_exp, self.profile_panel]
+                  self.gb_mode, self.gb_exp, self.gb_paper, self.gb_exp_paper, self.act_flight,
+                  self.act_helios, self.plan_tree.gb_edit, self.profile_panel]
         if m is not None:
             if m.drawing:
                 m.btn_draw.setChecked(False); m._toggle_draw(False)
                 m.set_aoi_polygon(list(self.drawn_polygon.exterior.coords))
-            if m.editing:
+            if m.picking_home:
+                self.btn_home.setChecked(False); m.pick_home(False)
+            if m.editing and self.paper_plan is None:
                 m.btn_edit.setChecked(False); m._toggle_edit(False)
             things += [m.btn_draw, m.btn_edit, m.btn_pass, m.btn_del, m.btn_focus, m.btn_all,
                        m.btn_confirm]
@@ -1518,10 +1576,7 @@ class MainWindow(QMainWindow):
             self.mapview.clear_route_passes()
         self.loaded_route = None; self._set_route_mode(False)
         self._clear_results()
-        self.paper_plan = res
-        self._show_summary()
-        if self.mapview is not None:
-            self.mapview.show_scans(res.scans)
+        self._present_paper(res)
         self._refresh_aoi_combo()
         self.lbl_aoi.setText('✓ polygon planned.')
         self.statusBar().showMessage(
@@ -1529,14 +1584,252 @@ class MainWindow(QMainWindow):
 
     def _on_paper_failed(self, msg):
         self._end_planning()
-        self._show_summary()
+        self._restore_after_job()
         self.statusBar().showMessage('Planning failed.')
         QMessageBox.critical(self, 'Paper C plan', msg)
 
     def _on_paper_cancelled(self):
         self._end_planning()
-        self._show_summary()
+        self._restore_after_job()
         self.statusBar().showMessage('Planning cancelled.')
+
+    def _restore_after_job(self):
+        self._show_summary()
+        if self.paper_plan is not None and self.mapview is not None:
+            self.mapview.set_editable_curves(self.paper_plan.curves)      # drop a dragged preview
+
+    def _present_paper(self, res):
+        """Show a Paper C plan everywhere: summary, tree, map, chart, 3-D window."""
+        self.paper_plan = res
+        self._show_summary()
+        self._sync_paper_tools()
+        self._draw_paper()
+        self._update_undo_actions()
+
+    def _sync_paper_tools(self):
+        """Tree, chart, 3-D window and export buttons follow self.paper_plan."""
+        res = self.paper_plan
+        on = res is not None
+        self.plan_tree.setVisible(on)
+        if self.plan_tree.res is not res:
+            self.plan_tree.show_plan(res)
+        for w in (self.btn_3d, self.btn_flight, self.btn_helios, self.act_3d, self.act_flight, self.act_helios):
+            w.setEnabled(on)
+        self.gb_exp_paper.setVisible(on or self._paper_mode())
+        if on:
+            self.btn_geojson.setEnabled(True); self.btn_csv.setEnabled(True)
+        if self._view3d is not None:
+            if on:
+                self._view3d.set_plan(res)
+            else:
+                self._view3d.close()
+        self._sync_strip()
+
+    def _draw_paper(self):
+        m, res = self.mapview, self.paper_plan
+        if m is None or res is None:
+            return
+        m.show_scans(res.scans)
+        m.btn_edit.setEnabled(self._paper_worker is None)
+        m.set_editable_curves(res.curves)
+        m.show_home(self.home_point)
+        self._draw_part(self.plan_tree.key())
+
+    def _draw_part(self, key):
+        """Ground colours: the selected part's own density, or, for the whole plan, the cells
+        that stay below the target."""
+        m, res = self.mapview, self.paper_plan
+        if m is None or res is None:
+            return
+        P = res.plan
+        if key == WHOLE or self.plan_tree.metrics is None:
+            m.show_part_density(density_cells(P), P.p.dens_cell)
+            m.highlight_pass(None)
+            m.select_curve(None)
+            return
+        part = self.plan_tree.metrics
+        m.show_part_density(density_cells(P, part['cells'], part['own']), P.p.dens_cell)
+        pieces = res.scans[key[1]]['pieces']
+        pieces = pieces if key[0] == 'scan' else [pieces[key[2]]]
+        m.highlight_pass([p[:2] for q in pieces for p in q['pts']])
+        m.select_curve(self.plan_tree.line_index())
+
+    def _on_part_selected(self, key):
+        self.lbl_summary.setVisible(key == WHOLE)        # a part shows its own figures instead
+        if self.paper_plan is None:
+            return
+        self._draw_part(key)
+        if key != WHOLE and not self._chart_closed:
+            self.act_profile.setChecked(True)            # opens the chart strip
+        self._sync_strip()
+
+    def _sync_strip(self):
+        """The strip under the map: the constant-altitude profile, or the chart of the selected
+        part of a Paper C plan."""
+        if getattr(self, 'part_chart', None) is None:
+            return
+        on, paper = self.act_profile.isChecked(), self.paper_plan is not None
+        self.profile_panel.setVisible(on and not paper)
+        self.part_chart.setVisible(on and paper)
+        if on and paper:
+            sizes = self.body_splitter.sizes()
+            if sizes[2] < 60:
+                total = sum(sizes) or self.height()
+                self.body_splitter.setSizes([max(int(total * 0.62), total - 330), 0, 330])
+            key = self.plan_tree.key()
+            if self.plan_tree.metrics is not None:
+                self.part_chart.show_part(self.paper_plan, key, self.plan_tree.metrics)
+            else:
+                self.part_chart.clear()
+
+    # ---- changing the lines of a Paper C plan
+    def _edit_paper(self, change, what):
+        """Run change(plan, progress) -> plan in the background, with undo."""
+        old = self.paper_plan
+        if old is None or self._paper_worker is not None:
+            return
+
+        def done(res):
+            self._end_planning()
+            self._paper_undo.append(old)
+            del self._paper_undo[:-self._EDIT_HISTORY_MAX]
+            self._paper_redo.clear()
+            self._present_paper(res)
+            self.statusBar().showMessage(f'{what}.')
+        self._run_paper_job(lambda progress: change(old.plan, progress), done)
+
+    def _to_plan(self, xy):
+        return [float(c) for c in self.paper_plan.plan.T.from_src(*xy)]
+
+    def _curve_track(self, k, end, a, b):
+        """Ground track (local metres) of line k after dragging it from a to b (map points)."""
+        import numpy as np
+        P = self.paper_plan.plan
+        xy, a, b = P.lines[k].xy, self._to_plan(a), self._to_plan(b)
+        if end is not None:
+            return line_edit.move_end_track(xy, end, b, P.p)
+        i = int(np.argmin(np.hypot(xy[:, 0] - a[0], xy[:, 1] - a[1])))
+        return line_edit.bend_track(xy, i, (b[0] - a[0], b[1] - a[1]), P.p)
+
+    def _curve_preview(self, k, end, a, b):
+        xy = self._curve_track(k, end, a, b)[::8]
+        x, y = self.paper_plan.plan.T.to_src(xy[:, 0], xy[:, 1])
+        return list(zip(x.tolist(), y.tolist()))
+
+    def _on_curve_selected(self, k):
+        self.plan_tree.select_line(k)
+
+    def _on_curve_dragged(self, move):
+        k, end, a, b = move
+        xy = self._curve_track(k, end, a, b)
+        what = f'Line {k + 1} bent' if end is None else f'Line {k + 1} changed length'
+        self._edit_paper(lambda P, prog: line_edit.set_track(P, k, xy, prog), what)
+
+    def _set_line_speed(self, k, v):
+        self._edit_paper(lambda P, prog: line_edit.set_speed(P, k, v, prog), f'Line {k + 1} set to {v:.1f} m/s')
+
+    def _set_line_lift(self, k, dz):
+        self._edit_paper(lambda P, prog: line_edit.set_lift(P, k, dz, prog), f'Line {k + 1} raised by {dz:.0f} m')
+
+    def _delete_line(self, k):
+        self._edit_paper(lambda P, prog: line_edit.delete(P, [k], prog), f'Line {k + 1} deleted')
+
+    # ---- home point
+    def _pick_home(self, on):
+        if self.dtm is None or self.mapview is None:
+            self.btn_home.setChecked(False)
+            self.statusBar().showMessage('Open a DTM first.')
+            return
+        self.mapview.pick_home(on)
+        self.statusBar().showMessage('Click the take-off point on the map.' if on else '')
+
+    def _on_home_picked(self, xy):
+        self.btn_home.setChecked(False)
+        z = self.dtm.elevation_at(*xy)
+        if z != z:
+            self.statusBar().showMessage('The DTM has no data there: choose another home point.')
+            return
+        self._set_home(tuple(xy))
+
+    def _set_home(self, xy):
+        """Set or clear the home point; a finished plan gets its take-offs and transits again."""
+        if self.paper_plan is not None:
+            self._set_busy(True, 'Planning take-off, transit and landing…')
+            try:
+                P = with_home(self.paper_plan.plan, xy, log=lambda m: None)
+            except Exception as e:
+                QMessageBox.warning(self, 'Home point', str(e))
+                return
+            finally:
+                self._set_busy(False)
+            self.home_point = xy
+            self._present_paper(type(self.paper_plan).from_plan(P))
+        self.home_point = xy
+        self._show_home_label()
+        if self.mapview is not None and self.dtm is not None:
+            self.mapview.show_home(xy)
+        self.statusBar().showMessage('Home point set.' if xy else 'Home point removed.')
+
+    def _show_home_label(self):
+        if self.home_point is None:
+            self.lbl_home.setText('Home point: not set')
+        else:
+            from .geo import fmt_utm
+            self.lbl_home.setText('Home point: ' + fmt_utm(self.dtm.src.crs, *self.home_point))
+        self.btn_home_clear.setEnabled(self.home_point is not None)
+
+    # ---- 3-D view and plan files
+    def _open_3d(self):
+        if self.paper_plan is None:
+            return
+        if self._view3d is None:
+            self._view3d = View3DDialog(self)
+        key = self.plan_tree.key()
+        self._view3d.set_plan(self.paper_plan, None if key == WHOLE else key[1])
+        self._view3d.show(); self._view3d.raise_()
+
+    def _export_flight_files(self):
+        if self.paper_plan is None:
+            return
+        if not self.paper_plan.plan.sorties:
+            QMessageBox.information(self, 'Flight files', 'Set a home point first: the files contain '
+                                    'take-off, transit and landing.')
+            return
+        over = [f['text'] for f in self.paper_plan.plan.flags if f.get('rule') == 'endurance']
+        if over and QMessageBox.question(
+                self, 'Flight files', 'Some flights are longer than the battery allows:\n\n'
+                + '\n'.join(over[:6]) + '\n\nExport anyway?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, 'Export flight files',
+                                              self._export_name('flight_files.zip'), 'Zip (*.zip)')
+        if not path:
+            return
+        try:
+            data = build_zip(self.paper_plan.plan)
+            with open(path, 'wb') as f:
+                f.write(data)
+        except (OSError, ValueError) as e:
+            QMessageBox.critical(self, 'Flight files', str(e)); return
+        self.statusBar().showMessage(f'Wrote {len(self.paper_plan.scans)} scans → {path}. Check them '
+                                     'in QGroundControl before flying.')
+
+    def _export_helios(self):
+        if self.paper_plan is None:
+            return
+        folder = QFileDialog.getExistingDirectory(self, 'Folder for the HELIOS++ surveys')
+        if not folder:
+            return
+        from helios_export import export_surveys
+        folder = os.path.join(folder, self._export_name('helios_surveys'))
+        self._set_busy(True, 'Writing the HELIOS++ surveys…')
+        try:
+            files = export_surveys(self.paper_plan.plan, folder)
+        except Exception as e:
+            QMessageBox.critical(self, 'HELIOS++ surveys', str(e)); return
+        finally:
+            self._set_busy(False)
+        self.statusBar().showMessage(f'Wrote {len(files)} surveys → {folder}')
 
     def _compute(self):
         if self._paper_worker is not None:       # the button reads "Cancel planning"
@@ -1599,6 +1892,8 @@ class MainWindow(QMainWindow):
         enable the result-dependent actions. Shared by auto-compute and the loaded-route
         path, so both end up in exactly the same state once a result exists."""
         self.paper_plan = None
+        self._paper_undo, self._paper_redo = [], []
+        self._sync_paper_tools()
         self.setEnabled(True)
         self._render_summary(self.result)
         self._render_map_overlays(self.result)
@@ -1622,6 +1917,10 @@ class MainWindow(QMainWindow):
         """Add Pass (Edit Route sub-tool): two free clicks define the pass — payload is
         ((lon,lat) start, (lon,lat) end). Build it (altitude from terrain), append to the
         survey with a fresh pass id, and re-estimate."""
+        if self.paper_plan is not None:
+            pts = [self._to_plan(q) for q in payload]
+            self._edit_paper(lambda P, prog: line_edit.add(P, pts, prog), 'Line added')
+            return
         if not (self.survey_route and self.dtm and self.drawn_polygon is not None):
             return
         p0, p1 = payload
@@ -1698,10 +1997,27 @@ class MainWindow(QMainWindow):
 
     def _update_undo_actions(self):
         if getattr(self, 'act_undo', None) is not None:
-            self.act_undo.setEnabled(bool(self._edit_undo))
-            self.act_redo.setEnabled(bool(self._edit_redo))
+            self.act_undo.setEnabled(bool(self._edit_undo or self._paper_undo))
+            self.act_redo.setEnabled(bool(self._edit_redo or self._paper_redo))
+
+    def _step_paper(self, back, forward, what):
+        """Undo / redo on a Paper C plan: swap to the plan kept in `back`."""
+        if self._paper_worker is not None or not back:
+            return
+        forward.append(self.paper_plan)
+        res = back.pop()
+        P = res.plan
+        have = tuple(P.T.to_src(*P.home)) if P.home else None
+        if (have is None) != (self.home_point is None) or have and math.hypot(
+                *(a - b for a, b in zip(P.home, P.T.from_src(*self.home_point)))) > 0.1:
+            res = type(res).from_plan(with_home(P, self.home_point, log=lambda m: None))
+        self._present_paper(res)
+        self.statusBar().showMessage(what)
 
     def _undo_edit(self):
+        if self.paper_plan is not None:
+            self._step_paper(self._paper_undo, self._paper_redo, 'Undo — plan restored.')
+            return
         if not self._edit_undo:
             return
         current = self._snapshot_route(self.survey_route)
@@ -1713,6 +2029,9 @@ class MainWindow(QMainWindow):
         self._update_undo_actions()
 
     def _redo_edit(self):
+        if self.paper_plan is not None:
+            self._step_paper(self._paper_redo, self._paper_undo, 'Redo — change applied again.')
+            return
         if not self._edit_redo:
             return
         current = self._snapshot_route(self.survey_route)
@@ -1823,12 +2142,12 @@ class MainWindow(QMainWindow):
         """Show/hide the bottom elevation-profile bar (View menu / Ctrl+E)."""
         if getattr(self, 'profile_panel', None) is None:
             return
-        self.profile_panel.setVisible(on)
-        if on:
+        self._sync_strip()
+        if on and self.paper_plan is None:
             sizes = self.body_splitter.sizes()
-            if sizes[-1] == 0:                         # give the bar room when opening
+            if sizes[1] == 0:                          # give the bar room when opening
                 total = sum(sizes) or self.height()
-                self.body_splitter.setSizes([max(int(total * 0.72), total - 220), 220])
+                self.body_splitter.setSizes([max(int(total * 0.72), total - 220), 220, 0])
             self._refresh_profile()
 
     def _refresh_profile(self):
@@ -1911,7 +2230,18 @@ class MainWindow(QMainWindow):
         self.mapview.highlight_pass(coords)
 
     # ---------------------------------------------------------------- export
+    def _export_paper(self, title, name, kinds, write):
+        path, _ = QFileDialog.getSaveFileName(self, title, self._export_name(name), kinds)
+        if path:
+            with open(path, 'w', newline='', encoding='utf-8') as f:
+                write(f)
+            self.statusBar().showMessage(f'Wrote {len(self.paper_plan.scans)} scans → {path}')
+
     def _export_geojson(self):
+        if self.paper_plan is not None:
+            self._export_paper('Export plan GeoJSON', 'plan.geojson', 'GeoJSON (*.geojson)',
+                               lambda f: json.dump(geojson(self.paper_plan), f, indent=1))
+            return
         if not (self.result and self.result.route):
             return
         path, _ = QFileDialog.getSaveFileName(self, 'Export route GeoJSON',
@@ -1931,6 +2261,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f'Wrote {len(feats)} waypoints → {path}')
 
     def _export_csv(self):
+        if self.paper_plan is not None:
+            self._export_paper('Export plan CSV', 'plan.csv', 'CSV (*.csv)', lambda f: csv.writer(f).writerows(
+                [('scan', 'line', 'x', 'y', 'altitude_m', 'agl_m', 'speed_ms')] + waypoint_rows(self.paper_plan)))
+            return
         if not (self.result and self.result.route):
             return
         if self._route_tables and self._route_active:

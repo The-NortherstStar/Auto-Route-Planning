@@ -10,7 +10,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [_ROOT, os.path.join(_ROOT, 'src'), os.path.join(_ROOT, 'tests')]
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
+import numpy as np                                          # noqa: E402
 import pytest                                               # noqa: E402
+from PySide6.QtCore import QPointF, QSettings               # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox     # noqa: E402
 from shapely.geometry import Polygon, mapping               # noqa: E402
 
@@ -35,6 +37,13 @@ def _pump(until, timeout=120):
 @pytest.fixture
 def win(tmp_path):
     """Main window with the synthetic DTM open, a polygon drawn and Paper C mode chosen."""
+    # settings go to a file of this test: never read or change the user's own
+    store = str(tmp_path / 'settings.ini')
+    with mock.patch.object(MainWindow, '_settings', lambda self: QSettings(store, QSettings.IniFormat)):
+        yield from _window(tmp_path)
+
+
+def _window(tmp_path):
     w = MainWindow(); w.resize(1280, 820); w.show(); _app.processEvents()
     dtm = write_dtm(tmp_path / 'd.tif', 2039)
     with mock.patch('ui.main_window.QFileDialog.getOpenFileName', return_value=(dtm, '')):
@@ -80,12 +89,11 @@ def test_plan_runs_off_the_ui_thread_and_is_drawn(win):
     text = win.lbl_summary.text()
     for part in ('Paper C plan', 'Scans', 'Time', 'pts/m²', f"{100 * res.plan.density['share']:.1f}%"):
         assert part in text
-    # the constant-altitude tools would misread these lines: they stay off
-    assert win.result is None
-    assert not any(b.isEnabled() for b in (win.btn_csv, win.btn_geojson, win.act_save_route, m.btn_edit))
+    # the constant-altitude results stay out of it
+    assert win.result is None and not win.act_save_route.isEnabled()
+    assert all(b.isEnabled() for b in (win.btn_csv, win.btn_geojson, win.btn_3d, m.btn_edit))
     # hovering a line names its scan and altitude
     ax, ay, bx, by, za, zb, _ = m._scan_segs[0]
-    from PySide6.QtCore import QPointF
     tip = m.hover_tip_text(QPointF((ax + bx) / 2, (ay + by) / 2))
     assert 'Scan 1' in tip and f'{(za + zb) / 2:.0f} m' in tip
     # survives the map being redrawn
@@ -95,6 +103,7 @@ def test_plan_runs_off_the_ui_thread_and_is_drawn(win):
 
 
 def test_cancel_keeps_the_previous_result(win):
+    win._on_polygon_drawn(mapping(Polygon(hexagon(r=700, epsg=2039))))     # big enough to be caught planning
     win._set_mode('constant'); win._compute()
     before = win.result
     assert before.route
@@ -142,7 +151,226 @@ def test_switching_polygons_keeps_each_plan(win):
     assert win._slot_has_route(0) and not win._slot_has_route(1)
     win._switch_aoi(0)
     assert win.paper_plan is plan and win.mapview._scan_group is not None
-    assert 'Paper C plan' in win.lbl_summary.text()
+    assert 'Paper C plan' in win.lbl_summary.text() and win.plan_tree.res is plan
+
+
+# ------------------------------------------------------------ step 2: settings
+def test_every_setting_can_be_edited_and_reset(win):
+    from dataclasses import fields
+    from lidarplan.params import Params
+    s = win.settings_panel
+    names = [f.name for f in fields(Params)]
+    assert sorted(s.fields) == sorted(names)
+    assert s.params() == Params() and not any(b.isEnabled() for b in s.resets.values())
+    for n in names:
+        default = getattr(Params(), n)
+        w = s.fields[n]
+        new = 1 - default if hasattr(w, 'isChecked') else (
+            default + w.singleStep() if default + w.singleStep() <= w.maximum() else default - w.singleStep())
+        s.set_value(n, new)
+        assert getattr(s.params(), n) == pytest.approx(new) and new != default
+        assert s.resets[n].isEnabled() and s.resets[n].text().startswith('↺ ')
+        assert 'Default' in w.toolTip()
+        s.resets[n].click()
+        assert getattr(s.params(), n) == default and not s.resets[n].isEnabled()
+    s.set_value('rho', 100); s.set_value('K', 600)
+    s.btn_reset.click()
+    assert s.params() == Params()
+
+
+def test_planning_uses_the_settings_and_they_are_remembered(win):
+    s = win.settings_panel
+    for n, v in dict(rho=120, hlo=60, hhi=90, wup=3.0, K=600).items():
+        s.set_value(n, v)
+    _plan(win)
+    P = win.paper_plan.plan
+    assert (P.p.rho, P.p.hlo, P.p.hhi, P.p.wup, P.p.K) == (120, 60, 90, 3.0, 600)
+    agl = np.concatenate([L.z - L.g for L in P.flown])
+    assert agl.min() >= 59.9 and np.median(agl) < 91
+    assert '≥ 120 pts/m²' in win.lbl_summary.text()
+    win._save_settings()
+    other = MainWindow()
+    assert other.settings_panel.params() == s.params()
+    other.close()
+
+
+def test_settings_that_cannot_work_are_explained(win):
+    win.settings_panel.set_value('hlo', 120)                    # above the ceiling
+    assert 'below the AGL ceiling' in win.settings_panel.lbl_state.text()
+    with mock.patch('ui.main_window.QMessageBox.warning') as warn:
+        win.btn_compute.click()
+    assert 'below the AGL ceiling' in warn.call_args[0][2] and win._paper_worker is None
+    win.settings_panel.reset_all()
+    win.settings_panel.set_value('rho', 900)
+    assert 'minimum speed' in win.settings_panel.lbl_state.text()
+
+
+# ------------------------------------------------------------ step 3: scans and lines
+def test_tree_shows_each_scan_and_line(win):
+    _plan(win)
+    P, t = win.paper_plan.plan, win.plan_tree
+    assert t.isVisible() and t.tree.topLevelItemCount() == 1 + len(P.scans)
+    for i, s in enumerate(P.scans):
+        item = t.tree.topLevelItem(i + 1)
+        lines = [q for q in s['pieces'] if q['kind'] == 'line']
+        assert item.childCount() == len(lines) and f"Scan {s['index']}" in item.text(0)
+    t.select(('scan', 0))
+    scan = dict(t.metrics)
+    assert win.part_chart.isVisible() and not win.lbl_summary.isVisible()
+    j = next(j for j, q in enumerate(P.scans[0]['pieces']) if q['kind'] == 'line')
+    t.select(('line', 0, j))
+    m, text = t.metrics, t.lbl.text()
+    assert m['length'] < scan['length'] and m['time'] < scan['time']
+    for part in (f"{m['density']:.0f} pts/m²", f"{100 * m['overlap']:.0f}%", f"{m['agl'][0]:.0f}–{m['agl'][2]:.0f} m",
+                 f"{m['speed'][0]:.1f} m/s", 'Density', 'Side overlap', 'Above ground', 'Speed', 'Time', 'Altitude'):
+        assert part in text, part
+    # map: its own ground density and a highlight; chart: profile, height above ground, overlap
+    assert win.mapview._part_item is not None and win.mapview._pass_highlight_item is not None
+    altitude, agl, overlap = win.part_chart.axes
+    x, z = next(ln for ln in altitude.lines if ln.get_label() == 'Flight').get_data()
+    assert np.allclose(z, m['profile'][2]) and x[-1] == pytest.approx(m['length'], abs=1)
+    assert np.allclose(agl.lines[0].get_ydata(), m['profile'][2] - m['profile'][1])
+    assert len(overlap.lines) == 1 + len(m['overlaps'])         # neighbours + the required overlap
+    t.select(('plan',))
+    assert win.lbl_summary.isVisible() and t.metrics is None
+
+
+# ------------------------------------------------------------ step 4: editing
+def _drag(win, k, end, move):
+    """Drag line k on the map: its body (end None) or an end, by `move` scene pixels."""
+    m = win.mapview
+    if not m.editing:
+        m.btn_edit.setChecked(True); m._toggle_edit(True)
+        m.view.scale(4, 4)                                      # zoomed in, as when editing by hand
+    pts = m._curves[k]['pts']
+    a = pts[len(pts) // 2] if end is None else pts[-end]
+    b = QPointF(a.x() + move[0], a.y() + move[1])
+    assert m.edit_press(a) and m.edit_dragging()
+    m.edit_drag_move(b)
+    assert not m._curve_drag['item'].path().isEmpty()           # the preview
+    m.edit_drag_release(b)
+
+
+def test_lines_are_edited_on_the_map_with_undo(win):
+    _plan(win)
+    first = win.paper_plan
+    L = first.plan.lines[1]
+    _drag(win, 1, None, (0, 5))
+    _pump(lambda: win._paper_worker is None)
+    bent = win.paper_plan
+    assert bent is not first and 'bent' in win.statusBar().currentMessage()
+    moved = max(np.hypot(*(bent.plan.lines[1].xy - q).T).min() for q in L.xy)
+    assert 25 < moved < 60                                      # 5 pixels of 10 m
+    assert win.plan_tree.line_index() == 1 and win.mapview.editing
+    _drag(win, 1, 1, tuple(
+        12 * c / np.hypot(*(L.xy[-1] - L.xy[-20])) for c in (L.xy[-20] - L.xy[-1]) * (1, -1)))
+    _pump(lambda: win._paper_worker is None)
+    assert win.paper_plan.plan.lines[1].length < bent.plan.lines[1].length - 20
+    win.act_undo.trigger(); assert win.paper_plan is bent
+    win.act_undo.trigger(); assert win.paper_plan is first and not win.act_undo.isEnabled()
+    win.act_redo.trigger(); assert win.paper_plan is bent
+    # a click without a drag only selects
+    m = win.mapview
+    p = m._curves[0]['pts'][len(m._curves[0]['pts']) // 2]
+    m.edit_press(p); m.edit_drag_release(p)
+    assert win._paper_worker is None and win.plan_tree.line_index() == 0
+    m._delete_selected_edit()
+    _pump(lambda: win._paper_worker is None)
+    assert len(win.paper_plan.plan.lines) == len(bent.plan.lines) - 1
+
+
+def test_speed_height_delete_and_add_from_the_panel(win):
+    _plan(win)
+    t, n = win.plan_tree, len(win.paper_plan.plan.lines)
+    t.select_line(0)
+    assert t.gb_edit.isVisible()
+    t.sp_lift.setValue(15); t.liftSet.emit(t.line_index(), t.sp_lift.value())
+    _pump(lambda: win._paper_worker is None)
+    L = win.paper_plan.plan.lines[0]
+    assert (L.z - L.g).min() >= win.paper_plan.plan.p.hlo + 14.9
+    t.speedSet.emit(0, 7.0)
+    _pump(lambda: win._paper_worker is None)
+    assert win.paper_plan.plan.lines[0].prof['v'] == 7.0
+    x, y = win.paper_plan.curves[0][0], win.paper_plan.curves[0][-1]
+    t.btn_delete.click()
+    _pump(lambda: win._paper_worker is None)
+    assert len(win.paper_plan.plan.lines) == n - 1
+    win.mapview.passDrawn.emit((x, y))                          # the Add Pass tool
+    _pump(lambda: win._paper_worker is None)
+    assert len(win.paper_plan.plan.lines) == n
+    before = win.paper_plan
+    with mock.patch('ui.main_window.QMessageBox.critical') as crit:
+        win._edit_paper(lambda P, prog: (_ for _ in ()).throw(ValueError('cannot')), 'x')
+        _pump(lambda: win._paper_worker is None)
+    assert crit.called and win.paper_plan is before and len(win._paper_undo) == 4
+
+
+# ------------------------------------------------------------ step 5: home, files, 3-D
+def test_home_point_and_plan_files(win, tmp_path):
+    import csv
+    import json
+    import zipfile
+    _plan(win)
+    with mock.patch('ui.main_window.QMessageBox.information') as info:
+        win.btn_flight.click()
+    assert 'home point' in info.call_args[0][2]
+    win.btn_home.click()
+    assert win.mapview.picking_home
+    x, y = hexagon(r=450, epsg=2039)[3]
+    win.mapview.pick_home(False); win.mapview.homePicked.emit((x, y))
+    P = win.paper_plan.plan
+    assert len(P.sorties) == len(P.scans) and win.mapview._home_item is not None
+    assert 'not set' not in win.lbl_home.text() and 'allowed' in win.lbl_summary.text()
+
+    def save(name, button):
+        path = str(tmp_path / name)
+        with mock.patch('ui.main_window.QFileDialog.getSaveFileName', return_value=(path, '')):
+            button.click()
+        return path
+    assert len(zipfile.ZipFile(save('f.zip', win.btn_flight)).namelist()) == 2 + 2 * len(P.scans)
+    gj = json.load(open(save('p.geojson', win.btn_geojson), encoding='utf-8'))
+    lines = [f for f in gj['features'] if f['properties']['kind'] == 'line']
+    assert {f['properties']['scan'] for f in lines} == {s['index'] for s in P.scans}
+    assert len({round(c[2], 1) for f in lines for c in f['geometry']['coordinates']}) > 2      # real altitudes
+    rows = list(csv.reader(open(save('p.csv', win.btn_csv), encoding='utf-8')))
+    assert rows[0][:3] == ['scan', 'line', 'x'] and min(float(r[5]) for r in rows[1:] if r[1]) >= P.p.hlo - 0.1
+    with mock.patch('ui.main_window.QFileDialog.getExistingDirectory', return_value=str(tmp_path)):
+        win.btn_helios.click()
+    assert len(list((tmp_path / 'helios_surveys').glob('scan_*/survey.xml'))) == len(P.scans)
+    win.btn_home_clear.click()
+    assert win.paper_plan.plan.sorties == [] and win.mapview._home_item is None
+
+
+def test_3d_view(win):
+    _plan(win)
+    win.plan_tree.select(('scan', 0))
+    win.btn_3d.click(); _app.processEvents()
+    d = win._view3d
+    v = d.view
+    assert d.isVisible() and d.cmb.count() == 1 + len(win.paper_plan.scans) and d.cmb.currentData() == 0
+
+    def pixels():
+        im = v.grab().toImage().convertToFormat(v.grab().toImage().Format.Format_RGBA8888)
+        return np.frombuffer(bytes(im.constBits()), np.uint8).reshape(im.height(), im.width(), 4)[..., :3].astype(int)
+    a = pixels()
+    assert (np.abs(a - (22, 24, 27)).sum(axis=2) > 30).mean() > 0.15          # terrain fills much of the view
+    blue = np.array([0x33, 0x8c, 0xed])
+    assert (np.abs(a - blue).sum(axis=2) < 40).sum() > 50                     # and scan 1 is on it
+    v.az += 0.8
+    assert (pixels() != a).any()
+    # the camera: north is up, higher is higher, and nearer is nearer
+    v.reset(); v.az = 0.0
+    c = v.centre
+    x, y, w = v.project(np.array([c, c + (0, 100, 0), c + (0, 0, 100), c + (100, 0, 0)]))
+    assert y[1] < y[0] and y[2] < y[0] and x[3] > x[0] and w[1] > w[0]
+    # fly along the scan: the drone ends where the scan ends
+    d.slider.setValue(1000)
+    last = win.paper_plan.plan.scans[0]['pieces'][-1]
+    assert np.allclose(v.marker, [*last['xy'][-1], last['z'][-1]]) and 'above ground' in d.lbl.text()
+    d.cmb.setCurrentIndex(0)
+    assert v.marker is None and not d.slider.isEnabled()
+    win._clear_results()
+    assert not d.isVisible()
 
 
 def test_closing_the_window_stops_planning(win):

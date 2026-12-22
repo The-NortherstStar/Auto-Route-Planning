@@ -27,6 +27,10 @@ try:
     from .flowlayout import FlowLayout
 except ImportError:                                   # standalone import fallback
     from flowlayout import FlowLayout
+try:
+    from .curve_edit import CurveEditMixin
+except ImportError:
+    from curve_edit import CurveEditMixin
 
 _LAT_M = 111139.0
 
@@ -134,6 +138,10 @@ class _View(QGraphicsView):
             if k is not None:
                 self._owner.show_point_menu(k, e.globalPosition().toPoint())
                 e.accept(); return
+        if self._owner.picking_home and e.button() == Qt.LeftButton:
+            self._owner.pick_home(False)
+            self._owner.homePicked.emit(self._owner._world(self.mapToScene(e.position().toPoint())))
+            e.accept(); return
         if self._owner.drawing and e.button() == Qt.LeftButton:
             self._owner.add_vertex(self.mapToScene(e.position().toPoint()))
             e.accept(); return
@@ -175,7 +183,7 @@ class _View(QGraphicsView):
         super().keyPressEvent(e)
 
 
-class CanvasMap(QWidget):
+class CanvasMap(CurveEditMixin, QWidget):
     polygonDrawn = Signal(object)        # emits a GeoJSON Polygon geometry dict
     passDrawn = Signal(object)           # emits ((lon,lat) start, (lon,lat) end) for a new pass
     focusToggled = Signal(bool)          # Focus/Full toggle: True = focus on the AOI
@@ -183,6 +191,10 @@ class CanvasMap(QWidget):
     passesConfirmed = Signal()           # operator confirmed the selected passes
     passEditDelete = Signal(object)      # list[int] pass_ids to delete (Edit Route mode)
     passEditGeom = Signal(object)        # list[(pass_id, (lon0,lat0), (lon1,lat1))] after a drag
+    curveSelected = Signal(int)          # Paper C line clicked in Edit Route
+    curveDragged = Signal(object)        # (line, end 0/1 or None = body, from, to) after a drag
+    curveDelete = Signal(int)            # Paper C line to delete
+    homePicked = Signal(object)          # (lon, lat) clicked with the home tool
     passEditSplit = Signal(object)       # (pass_id, start, joint, end) lon/lat: bend into two
     #   (a shared endpoint moves every pass meeting there — a joint — in one batch)
 
@@ -214,6 +226,10 @@ class CanvasMap(QWidget):
         self._helios_item = None
         self._pass_highlight_item = None  # one pass highlighted from the elevation profile
         self._pass_segs = []             # [(ax, ay, bx, by, z)] scene coords, for hover
+        self._init_curves()
+        self.picking_home = False        # the next click sets the home point
+        self._home_item = None
+        self._part_item = None           # density of the part selected in the plan tree
         self._scan_group = None          # Paper C plan: curved lines + turns, coloured by scan
         self._scan_segs = []             # [(ax, ay, bx, by, za, zb, text)] scene coords, for hover
         self.adding_point = False        # 'Add point' tool on: clicks drop a marker
@@ -303,6 +319,7 @@ class CanvasMap(QWidget):
     def _reset_scene(self):
         self.scene.clear()                           # deletes all items, incl. route passes
         self._scan_group = None; self._scan_segs = []
+        self._home_item = self._part_item = None; self._forget_curves()
         self._aoi_item = self._route_group = self._density_item = None
         self._other_aoi_item = None
         self._helios_item = None
@@ -745,12 +762,14 @@ class CanvasMap(QWidget):
                 self.btn_draw.setChecked(False); self._toggle_draw(False)
             self.view.setFocus()                 # so the Delete key reaches keyPressEvent
             self._build_edit_overlay()
+            self._build_curves()
         else:
             if self.btn_pass.isChecked():        # leaving edit closes the Add Pass sub-tool
                 self.btn_pass.setChecked(False); self._toggle_pass(False)
             self._edit_drag = None; self._edit_split = None
             self._clear_edit_overlay()
-        self.btn_del.setEnabled(on and bool(self._selected_edit_pids()))
+            self._clear_curves()
+        self.btn_del.setEnabled(on and (bool(self._selected_edit_pids()) or self._curve_sel is not None))
 
     def set_editable_route(self, route):
         """Hand Edit Route mode the current survey passes (endpoint waypoints); rebuilds
@@ -844,6 +863,8 @@ class CanvasMap(QWidget):
         other pass endpoints sharing that point, so a joint moves as one — else select
         the nearest pass; dragging its body then bends it at a new joint. Returns True
         when the click was consumed."""
+        if self._curve_src:
+            return self._curve_press(sp)
         scale = abs(self.view.transform().m11()) or 1.0
         htol = 9.0 / scale
         for pid, d in self._edit_passes.items():
@@ -873,7 +894,7 @@ class CanvasMap(QWidget):
 
     def edit_dragging(self):
         """True while an edit-mode drag is in progress (a joint, or bending a line)."""
-        return self._edit_drag is not None or self._edit_split is not None
+        return self._edit_drag is not None or self._edit_split is not None or self._curve_drag is not None
 
     def _set_edit_seg(self, pid, seg):
         d = self._edit_passes[pid]
@@ -882,6 +903,8 @@ class CanvasMap(QWidget):
         d['item'].setPath(path); self._place_handles(pid)
 
     def edit_drag_move(self, sp):
+        if self._curve_drag is not None:
+            self._curve_drag_move(sp); return
         sp_ = self._edit_split
         if sp_ is not None:                         # bending: start → cursor → end
             d = self._edit_passes.get(sp_['pid'])
@@ -910,6 +933,8 @@ class CanvasMap(QWidget):
             d['item'].setPath(path); self._place_handles(pid)
 
     def edit_drag_release(self, sp):
+        if self._curve_drag is not None:
+            self._curve_drag_release(sp); return
         sp_ = self._edit_split
         if sp_ is not None:
             self._edit_split = None
@@ -954,6 +979,10 @@ class CanvasMap(QWidget):
             self.passEditGeom.emit(updates)
 
     def _delete_selected_edit(self):
+        if self._curve_src:
+            if self._curve_sel is not None:
+                self.curveDelete.emit(self._curve_sel)
+            return
         pids = self._selected_edit_pids()
         if pids:
             self.passEditDelete.emit(list(pids))
@@ -1077,6 +1106,7 @@ class CanvasMap(QWidget):
         """Full reset to the empty state (used when the DTM is cleared)."""
         self.scene.clear()
         self._scan_group = None; self._scan_segs = []
+        self._home_item = self._part_item = None; self._forget_curves()
         self._points = []; self._points_group = None
         self.adding_point = False
         self.btn_point.setChecked(False); self.btn_point.setEnabled(False)
@@ -1202,6 +1232,57 @@ class CanvasMap(QWidget):
         self.scene.addItem(grp)
         self._scan_group = grp
 
+    def pick_home(self, on):
+        """Home tool: while on, the next click on the map emits homePicked."""
+        self.picking_home = on
+        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
+        self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+
+    def show_home(self, xy):
+        """Mark the home point (lon, lat); None removes it."""
+        if self._home_item is not None:
+            self.scene.removeItem(self._home_item); self._home_item = None
+        if xy is None or self._inv is None:
+            return
+        disc = QGraphicsEllipseItem(-9, -9, 18, 18)
+        disc.setBrush(QBrush(QColor('#e8eaed'))); disc.setPen(QPen(QColor('#16181b'), 2))
+        disc.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations)
+        t = QGraphicsSimpleTextItem('H', disc)
+        f = t.font(); f.setPixelSize(12); f.setBold(True); t.setFont(f)
+        r = t.boundingRect(); t.setPos(-r.center())
+        disc.setPos(self._scene(*xy)); disc.setZValue(8)
+        self.scene.addItem(disc)
+        self._home_item = disc
+
+    def show_part_density(self, cells, size_m):
+        """Ground colours for rows of (lon, lat, density / target): orange to red below the target, light
+        to dark blue at and above it. [] removes them."""
+        if self._part_item is not None:
+            self.scene.removeItem(self._part_item); self._part_item = None
+        if not len(cells) or self._inv is None:
+            return
+        h, w, _ = self._relief.shape
+        ov = QImage(w, h, QImage.Format_RGBA8888); ov.fill(0)
+        p = QPainter(ov); p.setPen(QPen(Qt.NoPen))
+        p.setCompositionMode(QPainter.CompositionMode_Source)      # touching cells must not add up
+        half = max(0.5, 0.5 * size_m / self._pixel_m() + 0.05)
+        cells = np.asarray(cells, float)
+        i = self._inv
+        px = i.a * cells[:, 0] + i.b * cells[:, 1] + i.c
+        py = i.d * cells[:, 0] + i.e * cells[:, 1] + i.f
+        for x, y, r in zip(px.tolist(), py.tolist(), cells[:, 2].tolist()):
+            if r < 1:
+                c = QColor(int(198 + 57 * r), int(20 + 150 * r), int(20 - 20 * r), 185)
+            else:
+                k = min(r - 1, 1.0)
+                c = QColor(int(120 - 99 * k), int(190 - 130 * k), int(255 - 95 * k), 125)
+            p.setBrush(QBrush(c))
+            p.drawRect(QRectF(x - half, y - half, 2 * half, 2 * half))
+        p.end()
+        self._part_item = QGraphicsPixmapItem(QPixmap.fromImage(ov))
+        self._part_item.setZValue(5)                 # under the lines
+        self.scene.addItem(self._part_item)
+
     def _scan_label(self, grp, sp, text, hexcolor):
         """A scan's number in a dark disc ringed in its colour; same size at every zoom."""
         disc = QGraphicsEllipseItem(-10, -10, 20, 20)
@@ -1302,6 +1383,8 @@ class CanvasMap(QWidget):
     def clear_overlays(self):
         """Remove route + density + HELIOS overlays (keeps the DTM and drawn AOI)."""
         self._clear_scans()
+        self.set_editable_curves({})
+        self.show_part_density([], 1.0)
         for attr in ('_route_group', '_density_item', '_helios_item',
                      '_pass_highlight_item'):
             it = getattr(self, attr, None)
