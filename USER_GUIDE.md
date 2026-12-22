@@ -103,16 +103,41 @@ under a minute to several minutes, depending on the area. The map can be panned 
 meanwhile, and **Cancel** stops it and keeps what was there before.
 
 - Lines follow the terrain's contours and may curve. Along a line the altitude is level, climbs
-  at +2.5 m/s or descends at −1.5 m/s, at one steady speed.
+  or descends at one fixed rate each, at one steady speed.
 - The polygon is split into **scans**; one scan is one flight. Each has its own colour, with its
   number where it starts. Turns are thin dashed lines. Where a line is cut between two scans, the
-  second one repeats the last 50 m.
-- **Results** shows the lines, the scans, the time (without take-off, transit and landing) and the
-  share of the area that meets the density target. **Check** lists what needs a look.
-- Hover a line to see its scan, speed and altitude.
+  second one repeats the last part of it.
 
-The settings are fixed for now and are listed in the sidebar. Route editing, the elevation
-profile and export work only with constant-altitude routes.
+**Settings.** Every planner setting is in the sidebar, in sections. The button beside a setting
+shows its default and puts it back; a changed setting is bold. Point at a setting to read what it
+does. Settings are remembered. Two are off by default:
+
+- *Split into terrain regions* gives parts of the polygon that slope in different directions their
+  own family of lines. That usually means more lines and turns: plan with and without it and
+  compare the times.
+- *Fly along side valleys* adds a line along the floor of a deep valley that the other lines cross,
+  and lets those lines stay high over it.
+
+**Looking at the plan.** In **Results**, select a scan or a line to see its own density, side
+overlap, altitude, height above ground, speed and time. The map colours the ground by the density
+of that part alone (orange to red: below the target; blue: at or above it), and a chart under the
+map shows its altitude profile, height above ground and side overlap. With *Whole plan* selected,
+the map marks only the ground that stays below the target. **Check** lists what needs a look.
+**3-D view** (Ctrl+3) shows terrain and flight; choose one scan and move the slider to fly along it.
+
+**Changing lines.** Turn on **Edit Route**, then drag a line to bend it, or drag its end to shorten
+or lengthen it. **Add Pass** adds a line, **Delete** removes the selected one. A selected line's
+speed and height are set in **Results**. After every change the altitudes, turns, density and scans
+are worked out again. Ctrl+Z and Ctrl+Y undo and redo.
+
+**Files.**
+
+- *Flight files* (needs a **home point**, set in the sidebar): one QGroundControl `.plan` and one
+  JSON per scan, and a KML for Google Earth. **Open every `.plan` in QGroundControl and check it
+  before flying**: altitudes are in the DTM's height system, and the files have not been tested on
+  an autopilot.
+- *HELIOS++ surveys*: a terrain mesh and one survey per scan, for simulation.
+- *GeoJSON* and *CSV*: lines and turns with altitudes, in the DTM's coordinate system.
 
 ---
 

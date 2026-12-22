@@ -13,7 +13,7 @@ machine — no web server, no browser, no internet.
 - Terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
 - Analytical point-density estimate with optional CHM vegetation thinning (the CHM is validated against the DTM before use)
 - Scan frequency derived for a square (isotropic) point pattern from the flight geometry (AGL, speed, pulse rate, FOV), clamped to the mirror's 50–400 lines/s
-- **Paper C plan** mode: curved contour lines that climb and descend at fixed rates, split into scans (one scan = one flight), with its own density check (see [Paper C planner](#paper-c-planner))
+- **Paper C plan** mode: curved contour lines that climb and descend at fixed rates, split into scans (one scan = one flight); every setting editable, figures and charts per scan and line, line editing, 3-D view, flight files (see [Paper C planner](#paper-c-planner))
 - HELIOS++ LiDAR simulation to validate density (runs off the UI thread)
 - Under-density overlay colour-coded by failure cause — beyond scanner range (red), occlusion shadow (purple), thin/under-target (orange), not covered (grey) — with a "why cells fail" legend; HELIOS voids in red
 - Export waypoints as GeoJSON or CSV; save HELIOS trajectory / survey XML
@@ -86,7 +86,9 @@ Every push and PR runs `.github/workflows/ci.yml`:
 2. **Tests**: `pytest` on Windows, twice: with numba and without it (the NumPy fallback).
 3. **Build**: `build.ps1` builds the .exe from the pinned `requirements-lock.txt`, then
    runs the packaged `LidarRoutePlanner.exe --self-test`.
-4. **Artifacts**: the tested bundle and the self-test report (log + screenshot) can be
+4. **Installer**: builds the installer, installs it silently, self-tests the installed app
+   and uninstalls it.
+5. **Artifacts**: the tested installer, the tested bundle and the self-test report (log + screenshot) can be
    downloaded from the run page.
 
 To **release**, push a version tag:
