@@ -1,40 +1,46 @@
-"""Runs the whole plan: terrain -> steps 1–7 -> sorties, and packs results for the page."""
-import base64
-import io
-import math
+"""Runs the whole plan: terrain -> steps 1–7 -> sorties."""
 import time
+from types import SimpleNamespace
 
 import numpy as np
+from shapely import contains_xy, transform as shapely_transform
 from shapely.geometry import Polygon
 
 from .params import Params
-from .terrain import fetch_gedtm30, build_terrain, lonlat_box
-from .profile import design_speed, close_ceiling, joints_of
-from .lines import guide_function, choose_lines, pair_overlap
+from .terrain import build_terrain
+from .profile import design_speed, joints_of, solve_line
+from .progress import cancel_scope, check
+from .lines import grid_xy, guide_function, choose_lines, pair_overlap
 from .density import cell_grid, compute_density, repair_speeds, reprofile_slowed, restore_overlaps
 from .turns import order_and_turns
-from .missions import split, lower_bound, describe_cut, path_lines
+from .missions import split, lower_bound, path_lines
 from .transit import build_sorties, rdp
+
+MAX_MISSING = 0.02      # largest share of the polygon that may lack DTM data
 
 
 class Plan:
     pass
 
 
-def get_terrain(poly_ll, home_ll, p, dtm_path=None, log=print, extra_pts=(), epsg=None):
-    pts = list(poly_ll) + ([home_ll] if home_ll else []) + list(extra_pts)
-    box = lonlat_box(pts)
-    if dtm_path is None:
-        dtm_path = fetch_gedtm30(*lonlat_box(pts, 0.014), log=log)
-    T = build_terrain(dtm_path, *box, res=p.grid, margin=900.0, log=log, epsg=epsg)
-    T.path = dtm_path
-    return T
+def run(polygon, dtm_path=None, params=None, home=None, log=print, progress=None, terrain=None,
+        cancelled=None):
+    """Plan a survey of `polygon` (shapely Polygon, or [(x, y)]) over the DTM file. The polygon
+    and `home` (x, y) are in the DTM's own CRS. Without a home point no take-off, transit or
+    landing is planned (P.sorties is empty). progress(fraction, text) reports the steps;
+    planning stops with progress.Cancelled soon after cancelled() turns true."""
+    with cancel_scope(cancelled):
+        return _run(polygon, dtm_path, params, home, log, progress, terrain)
 
 
-def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, terrain=None):
+def _run(polygon, dtm_path, params, home_src, log, progress, terrain):
     t_start = time.time()
     p = params or Params()
-    prog = progress or (lambda s: None)
+
+    def prog(frac, text):
+        check()
+        if progress:
+            progress(frac, text)
     P = Plan()
     P.p = p
     P.log = []
@@ -43,24 +49,33 @@ def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, 
         P.log.append(msg)
         log(msg)
 
-    prog("Terrain")
-    T = terrain or get_terrain(poly_ll, home_ll, p, dtm_path, log=L)
+    prog(0.0, "Terrain")
+    if not hasattr(polygon, "exterior"):
+        polygon = Polygon(polygon)
+    pts = list(polygon.exterior.coords) + ([home_src] if home_src else [])
+    T = terrain or build_terrain(dtm_path, pts, res=p.grid, log=L)
     P.T = T
-    poly = Polygon([T.to_xy(*q) for q in poly_ll])
+    poly = shapely_transform(polygon, lambda c: np.column_stack(T.from_src(c[:, 0], c[:, 1])))
     if not poly.is_valid:
         poly = poly.buffer(0)
+    if poly.is_empty or poly.geom_type != "Polygon":
+        raise ValueError("The polygon crosses itself; draw it again.")
     P.poly = poly
-    if home_ll:
-        home = T.to_xy(*home_ll)
-    else:
-        c = poly.centroid
-        home = (c.x, c.y)
-        L("No home point given: using the polygon centre")
-    P.home = home
+    P.home = tuple(float(c) for c in T.from_src(*home_src)) if home_src else None
     flags = []
+    X, Y = grid_xy(T)
+    inside = contains_xy(poly, X, Y)
+    if not inside.any():
+        raise ValueError("The polygon is too small to plan.")
+    miss = float(T.missing[inside].mean())
+    if miss > MAX_MISSING:
+        raise ValueError(f"The DTM has no data in {miss*100:.0f}% of the polygon, so heights above "
+                         "ground there would be guesses. Use a DTM that covers it, or a smaller polygon.")
+    if miss > 0:
+        flags.append(dict(rule="terrain", text=f"the DTM has no data in {miss*100:.1f}% of the polygon; "
+                                               "ground there is copied from the nearest cell"))
 
     # step 1
-    prog("Step 1: speed from density")
     S1 = design_speed(p)
     P.s1 = S1
     L(f"Step 1: v* = {S1['vstar']:.2f} m/s, design speed {S1['v']:.1f} m/s, ramps +{S1['gup']:.3f} / -{S1['gdn']:.3f}, edge range {S1['edge_range']:.0f} m")
@@ -70,25 +85,29 @@ def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, 
         flags.append(dict(rule="range", text=f"edge slant range {S1['edge_range']:.0f} m exceeds {p.rmax:.0f} m"))
 
     # steps 2–3
-    prog("Steps 2–3: line field and guide surface")
+    prog(0.03, "Steps 2–3: line field and guide surface")
     G = guide_function(T, poly, p, log=L)
     if G["a1_warn"]:
         flags.append(dict(rule="A1", text="contour direction turns by more than 90° inside the polygon (summit or bowl); consider splitting it"))
-    prog("Step 3: choosing lines")
-    lines, gaps, f3 = choose_lines(T, G, poly, p, S1["v"], log=L, progress=prog)
+    prog(0.05, "Step 3: choosing lines")
+    span = G["phi"][G["inP"]]
+    n_est = max(2.0, float(span.max() - span.min()) * 1.3)       # expected number of lines
+
+    def line_progress(n):
+        prog(0.05 + 0.60 * min(1.0, n / n_est), f"Step 3: choosing line {n + 1}")
+    lines, gaps, f3 = choose_lines(T, G, poly, p, S1["v"], log=L, progress=line_progress)
     flags += f3
     L(f"Step 3: {len(lines)} lines, {sum(l.length for l in lines)/1000:.1f} km")
 
     # step 4 (final, refined profiles)
-    prog("Step 4: profiles")
-    from .profile import solve_line
+    prog(0.65, "Step 4: altitude profiles")
     for k, ln in enumerate(lines):
         pr = solve_line(ln.g, p, S1["v"], refine=True)
         if pr is not None:
             ln.prof = pr
 
     # step 5
-    prog("Step 5: density")
+    prog(0.72, "Step 5: density")
     X, Y, ins = cell_grid(poly, p.dens_cell)
     cells = np.column_stack([X[ins], Y[ins], T.h(X[ins], Y[ins])])
     speeds = [ln.prof["v"] for ln in lines]
@@ -103,21 +122,30 @@ def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, 
     share = float((rho >= p.rho).mean())
     line_time = sum(ln.length / ln.prof["v"] for ln in lines)
     L(f"Step 5: density target met on {share0*100:.1f}% of cells before, {share*100:.1f}% after; line time {line_time0:.0f} s -> {line_time:.0f} s")
-    if share < 1:
-        flags.append(dict(rule="density", text=f"{(1-share)*100:.1f}% of cells stay below {p.rho:.0f} pts/m² (usually slopes facing away from every line)"))
-    P.density = dict(cells=cells, rho=rho, X=X, Y=Y, ins=ins, share0=share0, share=share,
-                     line_time0=line_time0, line_time=line_time)
-
     # step 6
-    prog("Step 6: directions and turns")
+    prog(0.82, "Step 6: directions and turns")
     path = order_and_turns(T, lines, p, log=L)
     P.path = path
     lt = sum(e["t1"] - e["t0"] for e in path if e["kind"] == "line")
     tt = sum(e["time"] for e in path if e["kind"] == "turn")
     L(f"Step 6: {lt:.1f} s of lines + {tt:.1f} s of turns = {(lt+tt)/60:.1f} min")
 
+    # Step 6 may fly a line backwards, with its own profile: measure what is really flown
+    flown = [SimpleNamespace(xy=e["xy"], z=e["z"]) for e in path if e["kind"] == "line"]
+    rho, _ = compute_density(T, flown, cells, [e["v"] for e in path if e["kind"] == "line"], p)
+    share = float((rho >= p.rho).mean())
+    L(f"As flown: density target met on {share*100:.1f}% of cells")
+    if share < 1:
+        flags.append(dict(rule="density", text=f"{(1-share)*100:.1f}% of cells stay below {p.rho:.0f} pts/m² (usually slopes facing away from every line)"))
+    P.density = dict(cells=cells, rho=rho, X=X, Y=Y, ins=ins, share0=share0, share=share,
+                     line_time0=line_time0, line_time=line_time)
+    off = [e for e in path if T.is_missing(e["xy"][:, 0], e["xy"][:, 1]).any()]
+    if off:
+        flags.append(dict(rule="terrain", text=f"{len(off)} lines or turns pass over ground the DTM does not "
+                                               "cover; heights above ground there are guesses"))
+
     # step 7
-    prog("Step 7: missions")
+    prog(0.92, "Step 7: splitting into scans")
     res = split(path, p)
     if res is None:
         raise ValueError("No valid mission split: K may be too short for the shortest allowed strip.")
@@ -130,20 +158,21 @@ def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, 
     P.split, P.presets, P.lower_bound = res, presets, lb
 
     # sorties
-    prog("Sorties: home and transit")
-    sorties = build_sorties(T, home, path, res, p)
+    P.scans = scan_pieces(path, res)
+    sorties = build_sorties(T, P.home, path, res, p) if P.home else []
     for s in sorties:
         flags += s["flags"]
         s["waypoints"] = sortie_waypoints(T, s, path, p)
     P.sorties = sorties
     # line flags
-    for k, ln in enumerate(lines):
-        for f in ln.prof.get("flags", []):
+    for e in path_lines(path):
+        k = e["line"]
+        for f in e["prof"].get("flags", []):
             ff = dict(f)
             ff["line"] = k + 1
             flags.append(ff)
-        if ln.prof.get("rule") == "R2":
-            flags.append(dict(rule="R2", line=k + 1, text=f"line {k+1} slowed to {ln.prof['v']:.1f} m/s for steep ground"))
+        if e["prof"].get("rule") == "R2":
+            flags.append(dict(rule="R2", line=k + 1, text=f"line {k+1} slowed to {e['v']:.1f} m/s for steep ground"))
     P.lines, P.gaps, P.G, P.flags = lines, gaps, G, flags
     P.overlaps = []
     for k in range(len(lines) - 1):
@@ -152,41 +181,30 @@ def run(poly_ll, home_ll, params=None, dtm_path=None, log=print, progress=None, 
                                min=round(float(np.nanmin(o)), 3) if np.isfinite(o).any() else None))
     P.runtime = time.time() - t_start
     L(f"Done in {P.runtime:.0f} s")
-    prog("Done")
+    prog(1.0, "Done")
     return P
 
 
-SORTIE_PARAMS = ("transit_speed", "transit_clear", "takeoff_climb", "endurance_min", "reserve", "imu_run")
-
-
-def rehome(P, home_ll, sortie_params=None, dtm_path=None, log=print):
-    """Move home (and optionally change the sortie settings) and rebuild only the sorties:
-    take-off, transits, IMU runs, landing and the endurance check. Lines, profiles, density,
-    directions and the mission split are kept as they are."""
-    t0 = time.time()
-    p = P.p
-    for k, v in (sortie_params or {}).items():
-        if k in SORTIE_PARAMS and v is not None:
-            setattr(p, k, float(v))
-    T = P.T
-    hx, hy = T.to_xy(*home_ll)
-    if not T.inside(np.array(hx), np.array(hy), margin=200.0):
-        # the new home is off the terrain grid: rebuild the grid (same UTM zone) to cover it too
-        log("New home is outside the terrain grid: extending the terrain")
-        ring = [list(T.to_lonlat(x, y)) for x, y in P.poly.exterior.coords]
-        old_home = list(T.to_lonlat(*P.home))
-        P.T = T = get_terrain(ring, home_ll, p, dtm_path=dtm_path, log=log, extra_pts=[old_home], epsg=T.epsg)
-    P.home = (hx, hy)
-    sorties = build_sorties(T, P.home, P.path, P.split, p)
-    for s in sorties:
-        s["waypoints"] = sortie_waypoints(T, s, P.path, p)
-    P.sorties = sorties
-    P.flags = [f for f in P.flags if f.get("rule") not in ("endurance", "climb")] + [f for s in sorties for f in s["flags"]]
-    msg = (f"Home moved to {home_ll[1]:.5f}, {home_ll[0]:.5f}: {len(sorties)} sorties rebuilt in {time.time()-t0:.1f} s, "
-           f"longest {max(s['times']['total'] for s in sorties)/60:.1f} min of {sorties[0]['times']['budget']/60:.1f} min budget")
-    P.log.append(msg)
-    log(msg)
-    return P
+def scan_pieces(path, split_res):
+    """What each scan (one flight) flies, in flight order: per scan a dict with index, time [s]
+    and pieces. A piece is a line stretch (kind "line", with line, v, s0, s1, kinds) or a turn
+    (kind "turn", after), each with xy and z arrays. Where a line is cut between two scans,
+    the second one repeats the last p.dc metres."""
+    L = path_lines(path)
+    turns = {e["after"]: e for e in path if e["kind"] == "turn"}
+    out = []
+    for n, m in enumerate(split_res["missions"], 1):
+        pieces = []
+        for k, s0, s1, turn_follows in m["strips"]:
+            e = L[k]
+            i0 = max(0, int(np.searchsorted(e["s"], s0 - 1e-6)))
+            i1 = min(len(e["s"]) - 1, int(np.searchsorted(e["s"], s1 + 1e-6, side="right")) - 1)
+            pieces.append(dict(kind="line", line=k, v=e["v"], s0=float(s0), s1=float(s1),
+                               xy=e["xy"][i0:i1 + 1], z=e["z"][i0:i1 + 1], kinds=e["kinds"][i0:i1]))
+            if turn_follows:
+                pieces.append(dict(kind="turn", after=k, xy=turns[k]["xy"], z=turns[k]["z"]))
+        out.append(dict(index=n, time=float(m["time"]), pieces=pieces))
+    return out
 
 
 def sortie_waypoints(T, s, path, p):
@@ -232,121 +250,3 @@ def sortie_waypoints(T, s, path, p):
     for w in wps:
         w["agl"] = float(w["z"] - T.h(np.array(w["x"]), np.array(w["y"])))
     return wps
-
-
-# ------------------------------------------------------------------ for the page
-def hillshade(z, res):
-    gy, gx = np.gradient(z, res)
-    slope = np.arctan(np.hypot(gx, gy))
-    aspect = np.arctan2(-gx, gy)
-    az, alt = math.radians(315), math.radians(45)
-    hs = np.sin(alt) * np.cos(slope) + np.cos(alt) * np.sin(slope) * np.cos(az - aspect)
-    return np.clip(hs, 0, 1)
-
-
-def png_b64(rgba):
-    from PIL import Image
-    im = Image.fromarray((np.clip(rgba, 0, 1) * 255).astype("uint8"))
-    buf = io.BytesIO()
-    im.save(buf, "PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
-
-
-def grid_bounds_ll(T, x0, y0, x1, y1):
-    lo = T.to_lonlat(x0, y0)
-    hi = T.to_lonlat(x1, y1)
-    return [[lo[1], lo[0]], [hi[1], hi[0]]]
-
-
-def terrain_overlay(T):
-    hs = hillshade(T.z, T.res)[::-1]
-    z = T.z[::-1]
-    zn = (z - z.min()) / max(1e-9, z.max() - z.min())
-    import matplotlib.cm as cm
-    col = cm.terrain(0.15 + 0.7 * zn)
-    col[..., :3] *= (0.55 + 0.45 * hs[..., None])
-    col[..., 3] = 0.65
-    x0, y0, x1, y1 = T.extent
-    return dict(png=png_b64(col), bounds=grid_bounds_ll(T, x0, y0, x1, y1), zmin=float(T.z.min()), zmax=float(T.z.max()),
-                res=T.res, source=T.source)
-
-
-def ll(T, xy):
-    lon, lat = T.to_lonlat(np.asarray(xy)[:, 0], np.asarray(xy)[:, 1])
-    return [[float(a), float(b)] for a, b in zip(lon, lat)]
-
-
-def to_page(P):
-    T, p = P.T, P.p
-    feats = [dict(type="Feature", geometry=dict(type="Polygon", coordinates=[ll(T, np.array(P.poly.exterior.coords))]),
-                  properties=dict(kind="polygon"))]
-    for k, ln in enumerate(P.lines):
-        feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=ll(T, ln.xy)),
-                          properties=dict(kind="line", line=k + 1, v=ln.prof["v"], rule=ln.prof["rule"], links=ln.prof["links"])))
-    for e in P.path:
-        if e["kind"] == "turn":
-            feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=ll(T, e["xy"])),
-                              properties=dict(kind="turn", after=e["after"] + 1, time=round(e["time"], 1))))
-    for s in P.sorties:
-        for nm in ("out", "back"):
-            feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=ll(T, s[nm]["pts"][:, :2])),
-                              properties=dict(kind="transit", sortie=s["index"])))
-        wp = np.array([[w["x"], w["y"]] for w in s["waypoints"] if w["type"] in ("scan", "turn")])
-        if len(wp) > 1:
-            feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=ll(T, wp)),
-                              properties=dict(kind="mission", sortie=s["index"])))
-    hl = T.to_lonlat(*P.home)
-    feats.append(dict(type="Feature", geometry=dict(type="Point", coordinates=[hl[0], hl[1]]), properties=dict(kind="home")))
-    # profiles
-    profs = []
-    for k, ln in enumerate(P.lines):
-        st = max(1, len(ln.g) // 600)
-        U = close_ceiling(ln.g + p.hhi, p)
-        profs.append(dict(line=k + 1, s=ln.s[::st].round(1).tolist(), g=ln.g[::st].round(1).tolist(),
-                          lo=(ln.g + p.hlo)[::st].round(1).tolist(), hi=(ln.g + p.hhi)[::st].round(1).tolist(),
-                          hic=U[::st].round(1).tolist(), z=ln.z[::st].round(1).tolist(), v=ln.prof["v"],
-                          links=ln.prof["links"], rule=ln.prof["rule"], sf=None if not math.isfinite(ln.prof.get("shortest_flat", math.inf)) else round(ln.prof["shortest_flat"]),
-                          agl=[round(ln.prof["agl_min"]), round(ln.prof["agl_max"])]))
-    # density overlay
-    D = P.density
-    R = np.full(D["X"].shape, np.nan)
-    R[D["ins"]] = D["rho"]
-    # same scale as the 3-D view: below target red (far below) to orange (just below);
-    # at target light blue, darkening to deep blue at 2x target and above
-    r = np.nan_to_num(R / p.rho)
-    lo = np.array([198, 20, 20]) / 255, np.array([255, 170, 0]) / 255
-    hi = np.array([120, 190, 255]) / 255, np.array([21, 60, 160]) / 255
-    f_lo = np.clip(r, 0, 1)[..., None]
-    f_hi = np.clip(r - 1, 0, 1)[..., None]
-    rgb = np.where((r < 1)[..., None], lo[0] + (lo[1] - lo[0]) * f_lo, hi[0] + (hi[1] - hi[0]) * f_hi)
-    col = np.concatenate([rgb, np.where(np.isfinite(R), np.where(r < 1, 0.9, 0.7), 0)[..., None]], -1)
-    # rows of the cell grid run south to north; image rows run north to south
-    col = col[::-1]
-    hc = p.dens_cell / 2
-    x0, y0 = D["X"][0, 0] - hc, D["Y"][0, 0] - hc
-    x1, y1 = D["X"][-1, -1] + hc, D["Y"][-1, -1] + hc
-    hist, edges = np.histogram(D["rho"], bins=40, range=(0, max(3 * p.rho, float(np.percentile(D["rho"], 99)))))
-    L_ = path_lines(P.path)
-    timeline = [dict(kind=e["kind"], t0=round(e["t0"], 1), t1=round(e["t1"], 1),
-                     label=(f"ℓ{e['line']+1}" if e["kind"] == "line" else "")) for e in P.path]
-    missions = []
-    for s in P.sorties:
-        m = s["mission"]
-        missions.append(dict(index=s["index"], start=describe_cut(m["start_cut"], L_), end=describe_cut(m["end_cut"], L_, end=True),
-                             t0=round(m["t0"], 1), t1=round(m["t1"], 1), scan=round(m["time"], 1), penalty=round(m["penalty"], 3),
-                             times={k: round(v, 1) for k, v in s["times"].items()}, waypoints=len(s["waypoints"]),
-                             ok=s["times"]["total"] <= s["times"]["budget"]))
-    summary = dict(
-        area_km2=round(P.poly.area / 1e6, 3), v=P.s1["v"], vstar=round(P.s1["vstar"], 2), gup=round(P.s1["gup"], 3),
-        gdn=round(P.s1["gdn"], 3), s0=round(P.s1["s0"], 1), edge_range=round(P.s1["edge_range"]),
-        lines=len(P.lines), km=round(sum(l.length for l in P.lines) / 1000, 2), links=sum(l.prof["links"] for l in P.lines),
-        density_before=round(P.density["share0"] * 100, 1), density_after=round(P.density["share"] * 100, 1),
-        rho_min=round(float(P.density["rho"].min())), rho_median=round(float(np.median(P.density["rho"]))),
-        line_time=round(sum(e["t1"] - e["t0"] for e in P.path if e["kind"] == "line"), 1),
-        turn_time=round(sum(e["time"] for e in P.path if e["kind"] == "turn"), 1),
-        missions=P.split["count"], penalty=round(P.split["penalty"], 3), lower_bound=P.lower_bound, presets=P.presets,
-        runtime=round(P.runtime), heading=round(P.G["heading_global"], 1), terrain=T.source, grid=T.res)
-    return dict(geojson=dict(type="FeatureCollection", features=feats), profiles=profs, overlaps=P.overlaps,
-                density=dict(png=png_b64(col), bounds=grid_bounds_ll(T, x0, y0, x1, y1), hist=hist.tolist(),
-                             edges=edges.round(1).tolist(), target=p.rho),
-                timeline=timeline, missions=missions, gaps=P.gaps, flags=P.flags, summary=summary, log=P.log)

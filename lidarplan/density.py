@@ -7,7 +7,8 @@ from scipy.spatial import cKDTree
 from shapely import contains_xy
 
 from .profile import solve_line, floor01
-from .lines import pair_overlap
+from .lines import pair_overlap, facing_cosine
+from .progress import check
 
 
 def cell_grid(poly, step):
@@ -23,6 +24,7 @@ def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     """Density from line L at speed 1 m/s for each cell (fp cos i / (2 alpha R)), with a
     line-of-sight check. Returns (cell indices, values), plus the index of the line sample
     nearest each cell when with_sample is set."""
+    check()
     tree = cKDTree(L.xy)
     reach = p.rmax * math.sin(p.alpha) + 5
     d, j = tree.query(cells[:, :2], distance_upper_bound=reach)
@@ -38,8 +40,7 @@ def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     hd = np.hypot(vec[:, 0], vec[:, 1])
     dz = -vec[:, 2]
     fan = (dz > 0) & (np.arctan2(hd, np.maximum(dz, 1e-9)) <= p.alpha + 1e-6) & (R <= p.rmax)
-    N = T.normal(Q[:, 0], Q[:, 1])
-    cosi = np.abs((vec / np.maximum(R, 1e-9)[:, None] * N).sum(1))
+    cosi = facing_cosine(T, vec, R, Q)
     val = p.fp * cosi / (2 * p.alpha * np.maximum(R, 1e-9))
     # occlusion: march the ray, ignore the last 8% next to the target
     ts = np.linspace(0.05, 0.92, n_occ)

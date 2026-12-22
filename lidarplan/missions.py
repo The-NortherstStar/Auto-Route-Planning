@@ -1,8 +1,8 @@
 """Step 7 (Paper C §8): cut the single path into missions of at most K seconds,
 the "running movie", by an exact shortest-path DP over candidate cuts."""
-import math
-
 import numpy as np
+
+from .progress import check
 
 
 def path_lines(path):
@@ -82,11 +82,11 @@ def split(path, p, lamM=None, lref=None):
     nC = len(C)
     # end time of each cut used as an end
     best = np.full(nC, np.inf)
-    pen_of = np.zeros(nC)
     prev = np.full(nC, -1)
     win = {}
     best[0] = 0.0
     for i in range(nC - 1):
+        check()
         if not np.isfinite(best[i]) or C[i][0] == "end":
             continue
         for j in range(i + 1, nC):

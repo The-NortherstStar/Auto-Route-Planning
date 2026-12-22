@@ -5,11 +5,11 @@ import numpy as np
 from scipy.fft import dctn, idctn
 from scipy.ndimage import gaussian_filter
 from scipy.spatial import cKDTree
-from shapely.geometry import Point
 from shapely import contains_xy
 from skimage.measure import find_contours
 
 from .profile import solve_line
+from .progress import check
 
 
 # ------------------------------------------------------------ line field + guide
@@ -154,6 +154,13 @@ def edge_distance(T, P3, dirs, alpha, rmax, step=2.0):
     return np.where(hit, t_hit, tmax)
 
 
+def facing_cosine(T, vec, R, Q):
+    """Cosine between the ground normal at Q and the direction back to the scanner (vec goes
+    from the scanner to Q). Zero where the slope faces away: such ground gets no points."""
+    N = T.normal(Q[:, 0], Q[:, 1])
+    return np.maximum(-(vec / np.maximum(R, 1e-9)[:, None] * N).sum(1), 0.0)
+
+
 def point_density(T, P3, Q, v, p):
     """Single-pass density fp cos i / (2 alpha v R) at ground points Q from nadir points P3
     (one P3 per Q). Zero outside the scan fan."""
@@ -162,8 +169,7 @@ def point_density(T, P3, Q, v, p):
     d = np.hypot(vec[:, 0], vec[:, 1])
     dzv = -vec[:, 2]
     ok = (dzv > 0) & (np.arctan2(d, np.maximum(dzv, 1e-9)) <= p.alpha + 1e-6) & (R <= p.rmax)
-    N = T.normal(Q[:, 0], Q[:, 1])
-    cosi = np.abs((vec / np.maximum(R, 1e-9)[:, None] * N).sum(1))
+    cosi = facing_cosine(T, vec, R, Q)
     rho = p.fp * cosi / (2 * p.alpha * v * np.maximum(R, 1e-9))
     return np.where(ok, rho, 0.0)
 
@@ -312,9 +318,10 @@ def choose_lines(T, G, poly, p, v, log=print, progress=None):
     while not covered_beyond(T, G, lines[-1], poly, p, side=+1) and lines[-1].c < cmax + 1:
         A = lines[-1]
         if progress:
-            progress(f"Choosing line {len(lines)+1}")
+            progress(len(lines))
 
         def test(cc):
+            check()
             B = build_line(T, G, poly, cc, p, v)
             if B is None:
                 return None, -1, -1

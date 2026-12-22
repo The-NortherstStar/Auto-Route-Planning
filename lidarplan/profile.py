@@ -7,7 +7,8 @@ import math
 from fractions import Fraction
 
 import numpy as np
-from scipy.ndimage import grey_closing
+
+from .progress import check
 
 INF = 1 << 30
 
@@ -193,6 +194,7 @@ def least_envelope(L, gup, gdn, du):
 
 def _solve_fixed(g, v, p, floor=None, ceil=None, min_flat=0.0):
     """One DP at speed v. Returns profile dict or None."""
+    check()
     du = p.du
     gup = p.wup / v
     a, b = rate_ratio(p.wup, p.wdn)

@@ -162,6 +162,5 @@ def order_and_turns(T, lines, p, log=print):
         path.append(dict(kind="line", line=k, dir=dirs[k], xy=f["xy"], z=f["z"], g=f["g"], kinds=f["kinds"],
                          v=f["v"], s=f["s"], links=f["links"], prof=f["prof"], t0=t, t1=t + dur, length=f["s"][-1]))
         t += dur
-    line_time = sum(e["time"] if e["kind"] == "turn" else 0 for e in path)
     log(f"Directions chosen; {n} lines, {sum(1 for e in path if e['kind']=='turn')} turns, total {t/60:.1f} min")
     return path
