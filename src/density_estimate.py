@@ -36,10 +36,33 @@ _LAT_M = 111139.0  # metres per degree latitude (WGS-84 approximation)
 
 
 def _group_passes(route):
+    """Straight pieces to fly, each [start, end]: a pass with bends gives one piece per leg. The
+    two ends of a piece may have different altitudes."""
     passes = {}
     for wp in route:
-        passes.setdefault(wp.get("pass_id", 0), []).append(wp)
-    return list(passes.values())
+        if not math.isnan(float(wp["z"])):
+            passes.setdefault(wp.get("pass_id", 0), []).append(wp)
+    out = []
+    for pts in passes.values():
+        i = 0
+        while i + 1 < len(pts):
+            j = i + 1                       # reach as far as the pass stays one straight leg
+            while j + 1 < len(pts) and all(_straight(pts[i], b, pts[j + 1]) for b in pts[i + 1:j + 1]):
+                j += 1
+            out.append([pts[i], pts[j]])
+            i = j
+    return out
+
+
+def _straight(a, b, c):
+    """True when b lies on the straight, evenly climbing leg a -> c."""
+    u = [c[k] - a[k] for k in "xyz"]
+    n2 = u[0] ** 2 + u[1] ** 2
+    if n2 == 0:
+        return False
+    t = ((b["x"] - a["x"]) * u[0] + (b["y"] - a["y"]) * u[1]) / n2
+    off = math.hypot(a["x"] + t * u[0] - b["x"], a["y"] + t * u[1] - b["y"])
+    return 0 <= t <= 1 and off <= 1e-3 * math.sqrt(n2) and abs(a["z"] + t * u[2] - b["z"]) < 0.05
 
 
 def estimate_density_grid(
@@ -70,8 +93,7 @@ def estimate_density_grid(
     # return nothing, so those cells get no contribution.
     rng_max = _scanner_max_range(pulse_freq_hz)
 
-    passes = [p for p in _group_passes(route)
-              if len(p) >= 2 and not math.isnan(float(p[0]["z"]))]
+    passes = _group_passes(route)
     if not passes:
         return {"passed": False, "failing_cells_geo": [], "n_fail": 0,
                 "n_cells": 0, "median_density": 0.0, "min_density": 0.0,
@@ -165,13 +187,13 @@ def estimate_density_grid(
     # cross-track swath any pass can reach. Used to bound each pass to a sub-window.
     gmin_terr = float(np.nanmin(terr)) if np.isfinite(terr).any() else 0.0
     for pts in passes:
-        z_pass = float(pts[0]["z"])
+        z0, z1 = float(pts[0]["z"]), float(pts[-1]["z"])
         # ── Restrict this pass to its swath's bounding box ───────────────────
         # A cell is only ever reached if d ≤ h·tan_half (cross-track FOV). With h
-        # bounded by z_pass − gmin_terr, no cell farther than `reach` from the pass
+        # bounded by the pass's highest point − gmin_terr, no cell farther than `reach` from the pass
         # segment can pass that test, so cells outside this box contribute exactly 0.
         # Working on the sub-window is identical maths on far fewer cells.
-        max_h = z_pass - gmin_terr
+        max_h = max(z0, z1) - gmin_terr
         if max_h <= 1.0:
             continue                                # aircraft below/at the terrain — no swath
         reach = max_h * tan_half
@@ -197,6 +219,7 @@ def estimate_density_grid(
             fx, fy = ax, ay
             ux, uy = 1.0, 0.0
             pl = s_cell = None                      # point pass: no along-track extent
+            climb = 0.0
         else:
             # UNCLAMPED projection: (ox, oy) is the true perpendicular (cross-track)
             # offset and s_cell the cell's along-track position on the line (m from its
@@ -207,9 +230,12 @@ def estimate_density_grid(
             fx, fy = ax + tt * dx, ay + tt * dy
             pl = math.sqrt(L2); ux, uy = dx / pl, dy / pl   # along-track unit vector
             s_cell = tt * pl
+            climb = (z1 - z0) / pl                  # altitude gained per metre along the line
         ox, oy = Ew - fx, Nw - fy                   # cross-track aircraft→cell offset
         d = np.hypot(ox, oy)
-        h = z_pass - terr[rs, cs]                   # AGL above each cell
+        # aircraft altitude abeam of each cell (a level pass: z0 everywhere), and AGL there
+        z_air = z0 if climb == 0.0 else z0 + climb * np.clip(s_cell, 0.0, pl)
+        h = z_air - terr[rs, cs]
         with np.errstate(invalid="ignore"):
             in_swath = np.isfinite(h) & (h > 1.0) & (d <= h * tan_half)   # cross-track FOV
         # Only the cells actually in the swath do any per-look / occlusion work — the
@@ -224,6 +250,7 @@ def estimate_density_grid(
         Es, Ns = Ew[wr, wc], Nw[wr, wc]
         g_es, g_ns, nrm_s = g_ew[wr, wc], g_nw[wr, wc], nrmw[wr, wc]
         s_s = None if s_cell is None else s_cell[wr, wc]
+        t_s = terr[rs, cs][wr, wc]
         with np.errstate(invalid="ignore"):
             # Fore/aft along-track tilt grows 10° (swath centre) → 15° (edge); the
             # along-track ground reach of that tilt at this AGL is a_f.
@@ -232,9 +259,12 @@ def estimate_density_grid(
             for sgn, wgt in looks:
                 px = ox_s + sgn * a_f * ux           # this look's horizontal offset to cell
                 py = oy_s + sgn * a_f * uy
-                R = np.sqrt(px * px + py * py + h_s * h_s)   # slant range for this look
+                # on a climb, a fore or aft look is taken from another altitude
+                h_l = h_s if climb == 0.0 or s_s is None else (
+                    z0 + climb * np.clip(s_s - sgn * a_f, 0.0, pl) - t_s)
+                R = np.sqrt(px * px + py * py + h_l * h_l)   # slant range for this look
                 # cos(incidence) of THIS look's ray vs surface normal; flat ground → h/R.
-                cos_i = (h_s + px * g_es + py * g_ns) / (np.maximum(R, 1e-6) * nrm_s)
+                cos_i = (h_l + px * g_es + py * g_ns) / (np.maximum(R, 1e-6) * nrm_s)
                 # The aircraft must be ON the line when this look sees the cell: a fore
                 # look (sgn +1) sees a_f ahead, so it reaches a_f past the END but misses
                 # the first a_f; the aft look mirrors that at the start; nadir neither.
@@ -264,7 +294,7 @@ def estimate_density_grid(
                     for tf in (0.25, 0.45, 0.65, 0.82, 0.93):
                         Em = Es - (1.0 - tf) * px   # march point sensor→cell
                         Nm = Ns - (1.0 - tf) * py
-                        los = z_pass - tf * h_s     # straight sight-line altitude
+                        los = (z0 if climb == 0.0 else t_s + h_l) - tf * h_l   # straight sight-line altitude
                         blocked |= covered & (_terr_EN(Em, Nm) > los + occ_margin_m)
                     contrib = np.where(blocked, 0.0, contrib)
                 # scatter the per-cell results back (indices are unique within a look).

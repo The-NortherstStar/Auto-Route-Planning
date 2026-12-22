@@ -17,6 +17,7 @@ import math
 import numpy as np
 from numba import njit, prange
 
+from density_estimate import _group_passes
 from scanner import max_range_m as _scanner_max_range
 
 try:
@@ -28,18 +29,11 @@ except ImportError:
 _LAT_M = 111139.0
 
 
-def _group_passes(route):
-    passes = {}
-    for wp in route:
-        passes.setdefault(wp.get("pass_id", 0), []).append(wp)
-    return list(passes.values())
-
-
 @njit(parallel=True, cache=True, fastmath=False)
 def _fused_kernel(lon, lat, am, arr_f, arr,
                   ia, ib, ic, id_, ie, if_, lon_m, lat_m, cu, cvv, gdiv_e, gdiv_n,
                   t_a, t_c, t_e, t_f,
-                  pax, pay, pbx, pby, pz,
+                  pax, pay, pbx, pby, pz, pz1,
                   tan_half, fov, rng_max, prr, speed, occ_margin,
                   look_sgn, look_wgt, occlusion):
     """Per-cell density + coverage flags. Fuses the scaffold (terrain bilinear, native
@@ -102,15 +96,14 @@ def _fused_kernel(lon, lat, am, arr_f, arr,
         acc = 0.0
         rh = False; af = False; ac = False; bk = False
         for k in range(npass):
-            z = pz[k]
-            h = z - tz
-            if h <= 1.0:
+            z0 = pz[k]
+            if max(z0, pz1[k]) - tz <= 1.0:
                 continue
             ax = pax[k]; ay = pay[k]; bx = pbx[k]; by = pby[k]
             dxp = bx - ax; dyp = by - ay
             L2 = dxp * dxp + dyp * dyp
             point = L2 < 1e-9                         # point pass: no along-track extent
-            pl = 0.0; s_cell = 0.0
+            pl = 0.0; s_cell = 0.0; climb = 0.0
             if point:
                 fx = ax; fy = ay; ux = 1.0; uy = 0.0
             else:
@@ -119,6 +112,12 @@ def _fused_kernel(lon, lat, am, arr_f, arr,
                 fx = ax + tt * dxp; fy = ay + tt * dyp
                 pl = math.sqrt(L2); ux = dxp / pl; uy = dyp / pl
                 s_cell = tt * pl
+                climb = (pz1[k] - z0) / pl
+            # aircraft altitude abeam of the cell (a level pass: z0 everywhere)
+            z = z0 if climb == 0.0 else z0 + climb * min(max(s_cell, 0.0), pl)
+            h = z - tz
+            if h <= 1.0:
+                continue
             ox = Ec - fx; oy = Nc - fy
             d = math.sqrt(ox * ox + oy * oy)
             if d > h * tan_half:
@@ -135,8 +134,13 @@ def _fused_kernel(lon, lat, am, arr_f, arr,
                         continue
                 px = ox + sgn * a_f * ux
                 py = oy + sgn * a_f * uy
-                R = math.sqrt(px * px + py * py + h * h)
-                cos_i = (h + px * ge + py * gn) / (max(R, 1e-6) * nm)
+                # on a climb, a fore or aft look is taken from another altitude
+                hl = h; zl = z
+                if climb != 0.0 and not point:
+                    zl = z0 + climb * min(max(s_cell - sgn * a_f, 0.0), pl)
+                    hl = zl - tz
+                R = math.sqrt(px * px + py * py + hl * hl)
+                cos_i = (hl + px * ge + py * gn) / (max(R, 1e-6) * nm)
                 if cos_i <= 0.0:
                     bk = True                         # reached, but surface faces away
                     continue
@@ -154,7 +158,7 @@ def _fused_kernel(lon, lat, am, arr_f, arr,
                         rq = int((cvv + Nm / lat_m - t_f) / t_e)
                         cq = 0 if cq < 0 else (a_cols - 1 if cq > a_cols - 1 else cq)
                         rq = 0 if rq < 0 else (a_rows - 1 if rq > a_rows - 1 else rq)
-                        if arr[rq, cq] > z - tf * h + occ_margin:
+                        if arr[rq, cq] > zl - tf * hl + occ_margin:
                             blocked = True
                             break
                 if not blocked:
@@ -175,8 +179,7 @@ def estimate_density_grid_nb(
 ):
     """Numba fast path with the SAME signature and result dict as
     density_estimate.estimate_density_grid."""
-    passes = [p for p in _group_passes(route)
-              if len(p) >= 2 and not math.isnan(float(p[0]["z"]))]
+    passes = _group_passes(route)
     if not passes:
         return {"passed": False, "failing_cells_geo": [], "n_fail": 0,
                 "n_cells": 0, "median_density": 0.0, "min_density": 0.0,
@@ -223,12 +226,14 @@ def estimate_density_grid_nb(
 
     pax = np.empty(len(passes)); pay = np.empty(len(passes))
     pbx = np.empty(len(passes)); pby = np.empty(len(passes)); pz = np.empty(len(passes))
+    pz1 = np.empty(len(passes))
     for k, pts in enumerate(passes):
         pax[k] = (pts[0]["x"] - cu) * lon_m
         pay[k] = (pts[0]["y"] - cvv) * lat_m
         pbx[k] = (pts[-1]["x"] - cu) * lon_m
         pby[k] = (pts[-1]["y"] - cvv) * lat_m
         pz[k] = float(pts[0]["z"])
+        pz1[k] = float(pts[-1]["z"])
 
     if nfb:
         look_sgn = np.array([0.0, 1.0, -1.0]); look_wgt = np.array([1.0 / 3.0] * 3)
@@ -239,7 +244,7 @@ def estimate_density_grid_nb(
         lon, lat, am, arr_f, arr,
         inv.a, inv.b, inv.c, inv.d, inv.e, inv.f, lon_m, lat_m, cu, cvv,
         t.a * lon_m, t.e * lat_m, t.a, t.c, t.e, t.f,
-        pax, pay, pbx, pby, pz,
+        pax, pay, pbx, pby, pz, pz1,
         tan_half, fov, rng_max, float(pulse_freq_hz), float(speed_ms), float(occ_margin_m),
         look_sgn, look_wgt, bool(occlusion))
 
