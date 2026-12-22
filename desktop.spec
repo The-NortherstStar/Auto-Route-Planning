@@ -25,6 +25,9 @@ for pkg in ('rasterio', 'pyproj', 'shapely', 'laspy', 'lazrs', 'matplotlib',
 
 hiddenimports += collect_submodules('rasterio')
 hiddenimports += collect_submodules('numba')
+# lidarplan (the Paper C planner) is imported normally by ui/paperc.py; naming it keeps every
+# module in the bundle. SciPy and scikit-image are covered by PyInstaller's own hooks.
+hiddenimports += collect_submodules('lidarplan')
 # src/ modules imported dynamically (sys.path.insert) — name them explicitly.
 hiddenimports += [
     'dtm', 'route_planner', 'density_estimate', 'density_estimate_nb',

@@ -118,6 +118,17 @@ def run(out_dir=None):
             assert a[k] == b[k], f'{k}: numpy={a[k]} numba={b[k]}'
         return f'numba {numba.__version__}, {a["n_cells"]} cells identical'
 
+    def paper_c_plan():
+        import scipy
+        import skimage
+        from lidarplan.pipeline import run as plan
+        cx, cy, r = 700300.0, 3500300.0, 180.0
+        P = plan([(cx - r, cy - r), (cx + r, cy - r), (cx + r, cy + r), (cx - r, cy + r)],
+                 dtm_path, log=lambda m: None)
+        assert P.lines and P.scans and P.density['share'] > 0.9, P.density['share']
+        return (f'scipy {scipy.__version__}, scikit-image {skimage.__version__}, '
+                f'{len(P.lines)} lines, {len(P.scans)} scans')
+
     def gui_compute():
         from unittest import mock
         from PySide6.QtWidgets import QApplication
@@ -150,6 +161,7 @@ def run(out_dir=None):
     check('LAZ write/read (lazrs)', laz_roundtrip)
     check('Chart render (matplotlib)', matplotlib_render)
     check('Density estimate: numba JIT == NumPy', numba_matches_numpy)
+    check('Paper C plan (lidarplan, SciPy, scikit-image)', paper_c_plan)
     check('Main window: open DTM, polygon, Compute', gui_compute)
 
     log('SELFTEST ' + ('FAILED: ' + ', '.join(failed) if failed else 'PASSED'))
