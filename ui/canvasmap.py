@@ -214,6 +214,8 @@ class CanvasMap(QWidget):
         self._helios_item = None
         self._pass_highlight_item = None  # one pass highlighted from the elevation profile
         self._pass_segs = []             # [(ax, ay, bx, by, z)] scene coords, for hover
+        self._scan_group = None          # Paper C plan: curved lines + turns, coloured by scan
+        self._scan_segs = []             # [(ax, ay, bx, by, za, zb, text)] scene coords, for hover
         self.adding_point = False        # 'Add point' tool on: clicks drop a marker
         self._points = []                # [(lon, lat)] dropped points (world coords)
         self._points_group = None        # scene group drawing them
@@ -300,6 +302,7 @@ class CanvasMap(QWidget):
     # ----------------------------------------------------------- data
     def _reset_scene(self):
         self.scene.clear()                           # deletes all items, incl. route passes
+        self._scan_group = None; self._scan_segs = []
         self._aoi_item = self._route_group = self._density_item = None
         self._other_aoi_item = None
         self._helios_item = None
@@ -556,16 +559,30 @@ class CanvasMap(QWidget):
         k = self.point_index_at(sp)
         if k is not None:                            # hovering a dropped point: its coordinate
             return self._point_text(*self._points[k]) + '\nright-click to delete'
-        if self.drawing_pass or not self._pass_segs:
+        if self.drawing_pass or not (self._pass_segs or self._scan_segs):
             return None
         # hover tolerance: a few screen pixels expressed in scene units
         scale = abs(self.view.transform().m11()) or 1.0
+        if self._scan_segs:
+            return self._scan_tip(sp, 6.0 / scale)
         best_z, best_d = None, 6.0 / scale
         for ax, ay, bx, by, z in self._pass_segs:
             d = _point_seg_dist(sp.x(), sp.y(), ax, ay, bx, by)
             if d <= best_d:
                 best_d, best_z = d, z
         return f'Pass altitude: {best_z:.0f} m' if best_z is not None else None
+
+    def _scan_tip(self, sp, tol):
+        """Scan, line, speed and altitude of the Paper C line under the cursor, or None."""
+        best, text = tol, None
+        for ax, ay, bx, by, za, zb, name in self._scan_segs:
+            d = _point_seg_dist(sp.x(), sp.y(), ax, ay, bx, by)
+            if d <= best:
+                L2 = (bx - ax) ** 2 + (by - ay) ** 2
+                t = ((sp.x() - ax) * (bx - ax) + (sp.y() - ay) * (by - ay)) / L2 if L2 else 0.0
+                z = za + (zb - za) * min(1.0, max(0.0, t))
+                best, text = d, f'{name}\nAltitude: {z:.0f} m'
+        return text
 
     def _show_tip(self, text):
         """Show `text` at the cursor for _TIP_MS (moving off hides it), or hide."""
@@ -1059,6 +1076,7 @@ class CanvasMap(QWidget):
     def clear(self):
         """Full reset to the empty state (used when the DTM is cleared)."""
         self.scene.clear()
+        self._scan_group = None; self._scan_segs = []
         self._points = []; self._points_group = None
         self.adding_point = False
         self.btn_point.setChecked(False); self.btn_point.setEnabled(False)
@@ -1097,6 +1115,7 @@ class CanvasMap(QWidget):
         if self.dtm is None:
             return
         # clear previous overlays
+        self._clear_scans()
         if self._route_group is not None:
             self.scene.removeItem(self._route_group); self._route_group = None
         if self._density_item is not None:
@@ -1142,6 +1161,57 @@ class CanvasMap(QWidget):
             self._marker(grp, self._scene(wps[0]['x'], wps[0]['y']), '#1a7f37')
             self._marker(grp, self._scene(wps[-1]['x'], wps[-1]['y']), '#cf222e')
             self._route_group = grp
+
+    def _clear_scans(self):
+        if self._scan_group is not None:
+            self.scene.removeItem(self._scan_group); self._scan_group = None
+        self._scan_segs = []
+
+    def show_scans(self, scans):
+        """Draw a Paper C plan: every scan (one flight) in its own colour, its lines solid
+        and its turns thin and dashed, with the scan's number where it starts. `scans` =
+        PaperCPlan.scans."""
+        self.clear_overlays()
+        if self.dtm is None or self._inv is None or not scans:
+            return
+        grp = QGraphicsItemGroup(); grp.setZValue(6)
+        labels = []
+        for s in scans:
+            for q in s['pieces']:
+                pts = [self._scene(x, y) for x, y, _ in q['pts']]
+                path = QPainterPath(pts[0])
+                for b in pts[1:]:
+                    path.lineTo(b)
+                line = q['kind'] == 'line'
+                # a dark edge keeps every colour readable on light and dark terrain
+                for color, width in ((QColor(16, 18, 20, 190), 5.5 if line else 3.0),
+                                     (QColor(s['color']), 3.0 if line else 1.5)):
+                    item = QGraphicsPathItem(path)
+                    pen = QPen(color, width); pen.setCosmetic(True)
+                    pen.setJoinStyle(Qt.RoundJoin); pen.setCapStyle(Qt.FlatCap)
+                    if not line:
+                        pen.setStyle(Qt.DashLine if color.alpha() == 255 else Qt.SolidLine)
+                    item.setPen(pen); grp.addToGroup(item)
+                self._scan_segs += [
+                    (a.x(), a.y(), b.x(), b.y(), pa[2], pb[2], q['text'])
+                    for a, b, pa, pb in zip(pts, pts[1:], q['pts'], q['pts'][1:])]
+            x, y, _ = s['pieces'][0]['pts'][0]
+            labels.append((self._scene(x, y), s))
+        for sp, s in labels:                             # above every line
+            self._scan_label(grp, sp, str(s['index']), s['color'])
+        self.scene.addItem(grp)
+        self._scan_group = grp
+
+    def _scan_label(self, grp, sp, text, hexcolor):
+        """A scan's number in a dark disc ringed in its colour; same size at every zoom."""
+        disc = QGraphicsEllipseItem(-10, -10, 20, 20)
+        disc.setBrush(QBrush(QColor('#16181b'))); disc.setPen(QPen(QColor(hexcolor), 2.5))
+        disc.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations)
+        num = QGraphicsSimpleTextItem(text, disc)
+        f = num.font(); f.setPixelSize(11); f.setBold(True); num.setFont(f)
+        num.setBrush(QBrush(QColor('#ffffff')))
+        r = num.boundingRect(); num.setPos(-r.center())
+        disc.setPos(sp); grp.addToGroup(disc)
 
     def _paint_cells(self, cells, color_hex, alpha, radius_m, max_pts=20000):
         """Paint cells (lon,lat) as ground-sized dots onto a transparent overlay
@@ -1231,6 +1301,7 @@ class CanvasMap(QWidget):
 
     def clear_overlays(self):
         """Remove route + density + HELIOS overlays (keeps the DTM and drawn AOI)."""
+        self._clear_scans()
         for attr in ('_route_group', '_density_item', '_helios_item',
                      '_pass_highlight_item'):
             it = getattr(self, attr, None)

@@ -25,6 +25,7 @@ from .planning import (PlanParams, compute_plan, load_dtm,
                        _pass_altitude, band_pass_altitudes, band_route_altitudes,
                        _LAT_M)
 from .geo import from_utm
+from .paperc import PaperCWorker, settings_html, summary_html
 from .version import __version__
 from .route_csv import (_looks_like_wkt, _locate_wkt_column,  # noqa: F401
                         read_route_table, row_segments, write_route_table)
@@ -237,13 +238,14 @@ def _route_pass_pts(route):
 # Per-polygon working state: what each loaded polygon remembers while you work on another.
 _SLOT_FIELDS = ('base_result', 'result', 'survey_route', '_edit_undo', '_edit_redo',
                 '_route_active', '_route_auto_alt', 'loaded_route', '_route_src',
-                '_route_picked')
+                '_route_picked', 'paper_plan')
 
 
 def _empty_slot():
     return {'base_result': None, 'result': None, 'survey_route': [], '_edit_undo': [],
             '_edit_redo': [], '_route_active': False, '_route_auto_alt': False,
-            'loaded_route': None, '_route_src': {}, '_route_picked': set()}
+            'loaded_route': None, '_route_src': {}, '_route_picked': set(),
+            'paper_plan': None}
 
 
 def _hr():
@@ -316,6 +318,9 @@ class MainWindow(QMainWindow):
         self._aoi_set = []               # several polygons from one file: [{'name','poly','slot'}]
         self._aoi_active = -1            # index of the polygon being worked on
         self._pending_aoi_set = None     # several polygons loaded before a DTM
+        self.paper_plan = None           # finished Paper C plan (PaperCPlan) shown now, or None
+        self._paper_worker = None        # running PaperCWorker, or None
+        self._paper_locked = []          # widgets switched off while it runs
 
         self._build_menu()
         self._build_body()
@@ -328,6 +333,10 @@ class MainWindow(QMainWindow):
         self._progress.setMaximumWidth(170)
         self._progress.hide()
         self.statusBar().addPermanentWidget(self._progress)
+        self.btn_cancel = QPushButton('Cancel')  # beside the bar: always in view while planning
+        self.btn_cancel.clicked.connect(self._cancel_planning)
+        self.btn_cancel.hide()
+        self.statusBar().addPermanentWidget(self.btn_cancel)
         self.statusBar().showMessage('Open a DTM to begin.')
 
     def _set_busy(self, on, msg=None):
@@ -344,7 +353,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- UI build
     def _build_menu(self):
-        m = self.menuBar().addMenu('&File')
+        self.menu_file = m = self.menuBar().addMenu('&File')
         a_dtm = QAction('Open DTM…', self); a_dtm.triggered.connect(self._open_dtm)
         a_wkt = QAction('Load polygons (.wkt/.csv, one or more files)…', self)
         a_wkt.triggered.connect(self._load_wkt_aoi)
@@ -447,8 +456,30 @@ class MainWindow(QMainWindow):
         al.addWidget(b_enter_aoi); al.addWidget(b_clear_aoi)
         v.addWidget(gb_aoi)
 
+        # ── Planning mode ── which planner Compute runs
+        self.gb_mode = gb_mode = QGroupBox('Planning mode')
+        ml = QVBoxLayout(gb_mode)
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItem('Constant altitude', 'constant')
+        self.cmb_mode.addItem('Paper C plan', 'paperc')
+        self.cmb_mode.setToolTip(
+            'Constant altitude: straight passes, each at one altitude.\n'
+            'Paper C plan: curved lines along the contours that climb and descend at fixed '
+            'rates, split into scans (one scan = one flight). Takes minutes.')
+        self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
+        ml.addWidget(self.cmb_mode)
+        v.addWidget(gb_mode)
+
+        self.gb_paper = QGroupBox('③ Paper C settings')
+        pl = QVBoxLayout(self.gb_paper)
+        lbl_paper = QLabel(settings_html()); lbl_paper.setTextFormat(Qt.RichText)
+        lbl_paper.setWordWrap(True)
+        pl.addWidget(lbl_paper)
+        self.gb_paper.setVisible(False)
+        v.addWidget(self.gb_paper)
+
         # ── Flight ── (workflow step ③)
-        gb_flight = QGroupBox('③ Flight')
+        self.gb_flight = gb_flight = QGroupBox('③ Flight')
         fl = QFormLayout(gb_flight)
         fl.setRowWrapPolicy(QFormLayout.WrapLongRows)          # field drops under label
         fl.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)  # when the pane is narrow
@@ -460,7 +491,7 @@ class MainWindow(QMainWindow):
 
         # ── Scanner & density ── (workflow step ④) — routine knobs up top, the
         # set-once scanner internals tucked behind an "Advanced" disclosure.
-        gb_scan = QGroupBox('④ Scanner & density')
+        self.gb_scan = gb_scan = QGroupBox('④ Scanner & density')
         scl = QFormLayout(gb_scan)
         scl.setRowWrapPolicy(QFormLayout.WrapLongRows)
         scl.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
@@ -502,7 +533,7 @@ class MainWindow(QMainWindow):
         self.btn_compute.clicked.connect(self._compute)
         v.addWidget(self.btn_compute)
 
-        gb_exp = QGroupBox('Export lines'); el = QHBoxLayout(gb_exp)
+        self.gb_exp = gb_exp = QGroupBox('Export lines'); el = QHBoxLayout(gb_exp)
         self.btn_geojson = QPushButton('GeoJSON'); self.btn_geojson.setEnabled(False)
         self.btn_geojson.clicked.connect(self._export_geojson)
         self.btn_csv = QPushButton('CSV'); self.btn_csv.setEnabled(False)
@@ -609,6 +640,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_settings()
+        if self._paper_worker is not None:       # stop planning; a live QThread can't be destroyed
+            self._paper_worker.cancel()
+            self.hide()
+            self._paper_worker.wait()
         super().closeEvent(event)
 
     def _build_map(self):
@@ -1041,6 +1076,7 @@ class MainWindow(QMainWindow):
         """Show the uploaded passes waiting to be selected + confirmed for this polygon."""
         if self.mapview is None or not self.loaded_route:
             return
+        self._set_mode('constant')
         self.mapview.show_route_passes(_route_pass_pts(self.loaded_route))
         self.lbl_aoi.setText('Route loaded — click the passes relevant for point-cloud '
                              'production, then ✓ Confirm passes.')
@@ -1131,6 +1167,8 @@ class MainWindow(QMainWindow):
             # data; the route survived the re-render, so restore both.
             self.mapview.btn_edit.setEnabled(True)
             self.mapview.set_editable_route(self.survey_route)
+        elif self.paper_plan is not None:
+            self.mapview.show_scans(self.paper_plan.scans)
 
     def _on_map_focus_toggled(self, on):
         self._render_map(focus=on)
@@ -1140,6 +1178,7 @@ class MainWindow(QMainWindow):
         results never linger next to a changed (or absent) route."""
         self.result = None
         self.base_result = None
+        self.paper_plan = None
         self.survey_route = []
         self._reset_edit_history()
         self.lbl_summary.setText(self._empty_summary_html())
@@ -1253,7 +1292,7 @@ class MainWindow(QMainWindow):
             setattr(self, f, v)
         self.drawn_polygon = e['poly']
         self._present_current()
-        has = bool(self.result and self.result.route)
+        has = bool(self.result and self.result.route) or self.paper_plan is not None
         waiting = not has and bool(self.loaded_route)
         if not waiting:
             self.lbl_aoi.setText(f'✓ working on "{e["name"]}" ({i + 1} of {len(self._aoi_set)}).')
@@ -1278,12 +1317,9 @@ class MainWindow(QMainWindow):
                 finally:
                     self._set_busy(False)
             self._render_map(focus=True)
-            if not has and self.loaded_route:             # uploaded lines waiting here
+            if not has and self.paper_plan is None and self.loaded_route:   # uploaded lines waiting here
                 self._show_loaded_passes()
-        if has:
-            self._render_summary(self.result)
-        else:
-            self.lbl_summary.setText(self._empty_summary_html())
+        self._show_summary()
         self.btn_geojson.setEnabled(has)
         self.btn_csv.setEnabled(has)
         self.act_save_route.setEnabled(has)
@@ -1294,9 +1330,10 @@ class MainWindow(QMainWindow):
 
     def _slot_has_route(self, k):
         if k == self._aoi_active:
-            return bool(self.result and self.result.route)
-        r = self._aoi_set[k]['slot'].get('result')
-        return bool(r and r.route)
+            return bool(self.result and self.result.route) or self.paper_plan is not None
+        slot = self._aoi_set[k]['slot']
+        r = slot.get('result')
+        return bool(r and r.route) or slot.get('paper_plan') is not None
 
     def _refresh_aoi_combo(self):
         """The 'Working on' selector: one entry per polygon (✓ = has a route)."""
@@ -1380,11 +1417,143 @@ class MainWindow(QMainWindow):
             scan_freq_hz=self.sp_scanfreq.value(),
         )
 
+    # ------------------------------------------------------------ Paper C plan
+    def _paper_mode(self):
+        return self.cmb_mode.currentData() == 'paperc'
+
+    def _set_mode(self, mode):
+        self.cmb_mode.setCurrentIndex(self.cmb_mode.findData(mode))
+
+    def _on_mode_changed(self, *_):
+        paper = self._paper_mode()
+        self.gb_flight.setVisible(not paper)
+        self.gb_scan.setVisible(not paper)
+        self.gb_paper.setVisible(paper)
+        self._update_compute_button()
+
+    def _update_compute_button(self):
+        self.btn_compute.setText(
+            'Cancel planning' if self._paper_worker is not None else
+            'Plan with Paper C' if self._paper_mode() else
+            'Re-estimate route' if self._route_active else 'Compute Route')
+
+    def _show_summary(self):
+        """Results panel for whatever is planned on the current polygon."""
+        if self.result and self.result.route:
+            self._render_summary(self.result)
+        elif self.paper_plan is not None:
+            self.lbl_summary.setText(summary_html(self.paper_plan, self._active_aoi_name()))
+        else:
+            self.lbl_summary.setText(self._empty_summary_html())
+
+    def _start_paper_plan(self):
+        """Plan the polygon with lidarplan on a worker thread. What is on screen stays until
+        the new plan is ready, and stays for good if planning is cancelled or fails."""
+        if (self._edit_undo or self._route_active or self.loaded_route) and QMessageBox.question(
+                self, 'Paper C plan',
+                'A finished Paper C plan replaces the route on this polygon, with your edits '
+                'or uploaded lines.\n\nContinue?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        w = PaperCWorker(self.dtm_path, self.drawn_polygon, parent=self)
+        w.progress.connect(self._on_paper_progress)
+        w.planned.connect(self._on_paper_planned)
+        w.failed.connect(self._on_paper_failed)
+        w.cancelled.connect(self._on_paper_cancelled)
+        self._paper_worker = w
+        self._lock_for_planning()
+        self._update_compute_button()
+        self.lbl_summary.setText('<i style="color:#8b96a3;">Planning… this can take a few '
+                                 'minutes. You can pan and zoom the map meanwhile.</i>')
+        self._progress.setRange(0, 100); self._progress.setValue(0)
+        self._progress.show()
+        self.btn_cancel.setEnabled(True); self.btn_cancel.show()
+        w.start()
+
+    def _lock_for_planning(self):
+        """Switch off everything that could change the DTM, polygon or route under the running
+        plan. Panning, zooming and Cancel keep working."""
+        m = self.mapview
+        things = [self.menu_file, self.act_undo, self.act_redo, self.gb_data, self.gb_aoi,
+                  self.gb_mode, self.gb_exp, self.profile_panel]
+        if m is not None:
+            if m.drawing:
+                m.btn_draw.setChecked(False); m._toggle_draw(False)
+                m.set_aoi_polygon(list(self.drawn_polygon.exterior.coords))
+            if m.editing:
+                m.btn_edit.setChecked(False); m._toggle_edit(False)
+            things += [m.btn_draw, m.btn_edit, m.btn_pass, m.btn_del, m.btn_focus, m.btn_all,
+                       m.btn_confirm]
+        self._paper_locked = [t for t in things if t.isEnabled()]
+        for t in self._paper_locked:
+            t.setEnabled(False)
+
+    def _end_planning(self):
+        w, self._paper_worker = self._paper_worker, None
+        w.wait()                                 # its last signal comes just before it ends
+        w.deleteLater()
+        for t in self._paper_locked:
+            t.setEnabled(True)
+        self._paper_locked = []
+        self._progress.hide(); self._progress.setRange(0, 0)
+        self.btn_cancel.hide()
+        self.btn_compute.setEnabled(True)
+        self._update_compute_button()
+
+    def _cancel_planning(self):
+        self._paper_worker.cancel()
+        self.btn_cancel.setEnabled(False)
+        self.btn_compute.setEnabled(False)
+        self.btn_compute.setText('Cancelling…')
+        self.statusBar().showMessage('Cancelling…')
+
+    def _on_paper_progress(self, frac, text):
+        self._progress.setValue(int(100 * frac))
+        if self.btn_compute.isEnabled():         # not while cancelling
+            self.statusBar().showMessage(f'{text}…')
+
+    def _on_paper_planned(self, res):
+        self._end_planning()
+        if self.mapview is not None:
+            self.mapview.clear_route_passes()
+        self.loaded_route = None; self._set_route_mode(False)
+        self._clear_results()
+        self.paper_plan = res
+        self._show_summary()
+        if self.mapview is not None:
+            self.mapview.show_scans(res.scans)
+        self._refresh_aoi_combo()
+        self.lbl_aoi.setText('✓ polygon planned.')
+        self.statusBar().showMessage(
+            f'Done — {len(res.plan.lines)} lines in {len(res.scans)} scans')
+
+    def _on_paper_failed(self, msg):
+        self._end_planning()
+        self._show_summary()
+        self.statusBar().showMessage('Planning failed.')
+        QMessageBox.critical(self, 'Paper C plan', msg)
+
+    def _on_paper_cancelled(self):
+        self._end_planning()
+        self._show_summary()
+        self.statusBar().showMessage('Planning cancelled.')
+
     def _compute(self):
+        if self._paper_worker is not None:       # the button reads "Cancel planning"
+            self._cancel_planning()
+            return
         if self.dtm is None:
             return
         if self.drawn_polygon is None:
             QMessageBox.information(self, 'Polygon', 'Draw a polygon on the map first.')
+            return
+        if self._paper_mode():
+            self._start_paper_plan()
+            return
+        if self.paper_plan is not None and QMessageBox.question(
+                self, 'Compute route',
+                'This replaces the Paper C plan on this polygon.\n\nContinue?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         if self._route_active and self.survey_route:
             # Uploaded route: re-run the estimate on the same passes with current params.
@@ -1411,7 +1580,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.setEnabled(True)
             self._set_busy(False)
-            self.lbl_summary.setText(self._empty_summary_html())   # drop the busy line
+            self._show_summary()                                   # drop the busy line
             QMessageBox.critical(self, 'Compute error', str(e))
             self.statusBar().showMessage('Compute failed.')
             return
@@ -1421,12 +1590,15 @@ class MainWindow(QMainWindow):
         """Enter/leave 'uploaded-route' mode. In this mode Compute re-estimates the
         confirmed route with the current params instead of auto-planning a new one."""
         self._route_active = active
-        self.btn_compute.setText('Re-estimate route' if active else 'Compute Route')
+        if active:                               # an uploaded route uses the constant-altitude tools
+            self._set_mode('constant')
+        self._update_compute_button()
 
     def _finish_result(self, status_msg=None):
         """Render the summary + map overlays + profile for the current result and
         enable the result-dependent actions. Shared by auto-compute and the loaded-route
         path, so both end up in exactly the same state once a result exists."""
+        self.paper_plan = None
         self.setEnabled(True)
         self._render_summary(self.result)
         self._render_map_overlays(self.result)
