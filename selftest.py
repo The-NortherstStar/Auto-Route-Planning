@@ -155,6 +155,43 @@ def run(out_dir=None):
         return (f'{passes} lines, {len(r.route)} waypoints, '
                 f'{est["n_cells"]} cells estimated, Qt platform {app.platformName()}')
 
+    def gui_paper_c():
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        from shapely.geometry import box, mapping
+        from helios_export import export_surveys
+        from lidarplan import edit
+        from lidarplan.export import build_zip
+        from ui.main_window import MainWindow
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        w = MainWindow(); w.resize(1280, 800); w.show(); app.processEvents()
+        w.settings_panel.reset_all()
+        with mock.patch('ui.main_window.QFileDialog.getOpenFileName', return_value=(dtm_path, '')):
+            w._open_dtm()
+        w._on_polygon_drawn(mapping(box(700120, 3500120, 700480, 3500480)))
+        w._set_mode('paperc')
+        w._compute()
+        end = time.monotonic() + 300
+        while w._paper_worker is not None:
+            assert time.monotonic() < end, 'planning did not finish in 5 minutes'
+            app.processEvents(); time.sleep(0.01)
+        assert w.paper_plan is not None, w.statusBar().currentMessage()
+        w._set_home((700100.0, 3500100.0))
+        P = w.paper_plan.plan
+        w.plan_tree.select_line(0); app.processEvents()
+        assert w.plan_tree.metrics['density'] > 0 and w.part_chart.axes
+        w._open_3d(); app.processEvents()
+        assert not w._view3d.view.grab().isNull()
+        w.grab().save(os.path.join(out_dir, 'selftest_paperc.png'))
+        size = len(build_zip(P))
+        n = len(export_surveys(P, os.path.join(tmp, 'helios'), mesh_m=20))
+        Q = edit.bend(P, 0, len(P.lines[0].xy) // 2, (15.0, 15.0))
+        assert len(Q.lines) == len(P.lines)
+        # the settings were reset above only for this check: don't store them
+        with mock.patch.object(MainWindow, '_save_settings', lambda self: None):
+            w._view3d.close(); w.close()
+        return f'{len(P.lines)} lines, {len(P.scans)} scans, flight files {size:,} bytes, {n} HELIOS++ surveys'
+
     check('GeoTIFF write/read (GDAL)', gdal_write_read)
     check('Coordinate transform (PROJ data)', proj_transform)
     check('Geometry ops (GEOS)', geos_ops)
@@ -163,6 +200,7 @@ def run(out_dir=None):
     check('Density estimate: numba JIT == NumPy', numba_matches_numpy)
     check('Paper C plan (lidarplan, SciPy, scikit-image)', paper_c_plan)
     check('Main window: open DTM, polygon, Compute', gui_compute)
+    check('Main window: Paper C plan, viewer, 3-D, files, edit', gui_paper_c)
 
     log('SELFTEST ' + ('FAILED: ' + ', '.join(failed) if failed else 'PASSED'))
     print('\n'.join(lines))

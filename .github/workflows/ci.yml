@@ -1,5 +1,6 @@
 # Every push / PR: lint -> tests (with and without numba) -> build the .exe -> run the
-# packaged .exe's --self-test. The tested bundle is uploaded as a downloadable artifact.
+# packaged .exe's --self-test -> build the installer, install it, self-test the installed app.
+# The tested bundle and installer are uploaded as downloadable artifacts.
 # release.yml calls this same workflow for a tagged version.
 name: CI
 
@@ -130,6 +131,43 @@ jobs:
           name: selftest-report
           path: ${{ runner.temp }}/selftest/
           if-no-files-found: warn
+
+      - name: Build the installer (Inno Setup)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          ./make_installer.ps1 -Version '${{ steps.ver.outputs.version }}'
+
+      - name: Install it, self-test the installed app, uninstall
+        shell: pwsh
+        run: |
+          function Invoke-Wait($exe, $arguments, $minutes) {
+            $p = Start-Process $exe -ArgumentList $arguments -PassThru
+            if (-not $p.WaitForExit($minutes * 60000)) { $p.Kill(); throw "$exe timed out ($minutes min)." }
+            if ($p.ExitCode -ne 0) { throw "$exe failed (exit $($p.ExitCode))." }
+          }
+          $setup = (Get-ChildItem dist/installer/LidarRoutePlanner-Setup-*.exe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'installed app'          # a path with a space, on purpose
+          Invoke-Wait $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$dir`"") 10
+          $out = Join-Path $env:RUNNER_TEMP 'selftest-installed'
+          try { Invoke-Wait (Join-Path $dir 'LidarRoutePlanner.exe') @('--self-test', "`"$out`"") 15 }
+          finally { Get-Content (Join-Path $out 'selftest.log') -ErrorAction SilentlyContinue }
+          Start-Sleep 2
+          $left = @(Get-Process LidarRoutePlanner -ErrorAction SilentlyContinue)
+          if ($left.Count) { throw "$($left.Count) copies of the app are still running after the self-test." }
+          Invoke-Wait (Join-Path $dir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 5
+          Start-Sleep 5                                               # it finishes from a copy of itself
+          if (Test-Path (Join-Path $dir 'LidarRoutePlanner.exe')) { throw 'Uninstall left the app behind.' }
+
+      - name: Upload the tested installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: LidarRoutePlanner-Setup-${{ steps.ver.outputs.version }}
+          path: dist/installer/
+          retention-days: 30
 
       - name: Upload the tested bundle
         uses: actions/upload-artifact@v4

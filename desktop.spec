@@ -32,7 +32,7 @@ hiddenimports += collect_submodules('lidarplan')
 hiddenimports += [
     'dtm', 'route_planner', 'density_estimate', 'density_estimate_nb',
     'helios_integration', 'terrain_converter', 'helios_setup', 'helios_config',
-    'patch_scanner',
+    'patch_scanner', 'helios_export', 'scanner',
 ]
 
 a = Analysis(
