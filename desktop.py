@@ -10,10 +10,16 @@ the GUI: it computes a small route on the given DTM, runs HELIOS++ validation,
 and writes everything (including the [diag] env lines) to a log file. Use it to
 confirm HELIOS works in the frozen build on the target machine.
 """
+import multiprocessing
 import os
 import sys
 import math
 import tempfile
+
+# In the packaged app, Python's multiprocessing helpers are started by re-running this
+# program. This call runs the helper and exits; without it every helper would open another
+# copy of the whole app, which starts its own helper, and so on.
+multiprocessing.freeze_support()
 
 # Give numba a WRITABLE on-disk JIT cache (set before anything imports numba). In the
 # frozen bundle the modules live in a read-only dir, so without this the kernel would
