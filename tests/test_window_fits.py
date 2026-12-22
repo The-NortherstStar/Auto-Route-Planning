@@ -15,7 +15,7 @@ from PySide6.QtCore import QRect                         # noqa: E402
 from PySide6.QtWidgets import QApplication              # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
-from ui.main_window import MainWindow                    # noqa: E402
+from ui.main_window import MainWindow, _breakable        # noqa: E402
 
 
 def _toolbar_ok(w):
@@ -81,10 +81,27 @@ def test_window_fitted_to_screen():
     w.close()
 
 
+def test_sidebar_never_cuts_off_its_contents():
+    w = MainWindow(); w.resize(1100, 700); w.show(); _app.processEvents()
+    room = w.sidebar_scroll.viewport().width
+    need = w.sidebar_scroll.widget().minimumSizeHint
+    long_path = 'C:\\Users\\someone\\Documents\\Survey_Projects_2026\\terrain_model_final_version.tif'
+    w.lbl_dtm.setText('DTM: ' + _breakable(long_path))
+    assert _breakable(long_path).replace('\u200b', '') == long_path
+    for mode in ('constant', 'paperc'):
+        w._set_mode(mode)
+        w.scan_advanced.set_expanded(True)
+        for s in w.settings_panel.sections.values():
+            s.set_expanded(True)
+        _app.processEvents(); _app.processEvents()
+        assert need().width() <= room(), (mode, need().width(), room())
+    w.close()
+
+
 if __name__ == '__main__':
     ok = True
     for fn in (test_minimum_width_fits_small_screens, test_toolbar_wraps_and_stays_reachable,
-               test_window_fitted_to_screen):
+               test_window_fitted_to_screen, test_sidebar_never_cuts_off_its_contents):
         try:
             fn(); print(f'PASS  {fn.__name__}')
         except AssertionError as e:

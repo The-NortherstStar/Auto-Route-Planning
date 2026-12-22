@@ -256,6 +256,12 @@ def _empty_slot():
             'paper_plan': None, '_paper_undo': [], '_paper_redo': [], 'home_point': None}
 
 
+def _breakable(path):
+    """The path with invisible places where a label may wrap it: a Windows path has none of its
+    own, and would push the sidebar's contents out of view."""
+    return re.sub(r'([\\/_.\- ])', '\\1\u200b', path)
+
+
 def _hr():
     line = QFrame()
     line.setFrameShape(QFrame.HLine)
@@ -579,8 +585,20 @@ class MainWindow(QMainWindow):
         # a hidden child contributes nothing to the size hint, so measuring collapsed
         # would let the floor clip the advanced rows when the user opens them later.
         self.scan_advanced.set_expanded(True)
-        scroll.setMinimumWidth(panel.minimumSizeHint().width() + sb_w + 44)
+        width = panel.minimumSizeHint().width() + 44
         self.scan_advanced.set_expanded(False)
+        # the same for the Paper C mode, with every settings section open
+        was_open = {k: x.toggle.isChecked() for k, x in self.settings_panel.sections.items()}
+        for x in self.settings_panel.sections.values():
+            x.set_expanded(True)
+        for g, on in ((self.gb_flight, False), (self.gb_scan, False), (self.gb_paper, True)):
+            g.setVisible(on)
+        width = max(width, panel.minimumSizeHint().width() + 8)
+        for g, on in ((self.gb_flight, True), (self.gb_scan, True), (self.gb_paper, False)):
+            g.setVisible(on)
+        for k, x in self.settings_panel.sections.items():
+            x.set_expanded(was_open[k])
+        scroll.setMinimumWidth(width + sb_w)
         return scroll
 
     def _dspin(self, lo, hi, val, suffix, step):
@@ -765,7 +783,8 @@ class MainWindow(QMainWindow):
         crs = self.dtm.src.crs
         self.is_geo = crs.is_geographic if crs else True
         w, h = self.dtm.src.width, self.dtm.src.height     # native size (array may be windowed)
-        self.lbl_dtm.setText(f'DTM: {path}\n{w}×{h} px · CRS {crs}')
+        self.lbl_dtm.setText(f'DTM: {_breakable(path)}\n{w}×{h} px · CRS {crs}')
+        self.lbl_dtm.setToolTip(path)
         self.loaded_route = None; self._set_route_mode(False)
         self._clear_results()
         pending_set, self._pending_aoi_set = self._pending_aoi_set, None
