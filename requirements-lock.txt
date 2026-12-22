@@ -14,17 +14,20 @@ colorama==0.4.6           # via click
 contourpy==1.3.3          # via matplotlib
 cycler==0.12.1            # via matplotlib
 fonttools==4.63.0         # via matplotlib
+imageio==2.39.0           # via scikit-image
 kiwisolver==1.5.0         # via matplotlib
 laspy==2.7.0              # via -r requirements.txt
 lazrs==0.8.1              # via laspy
+lazy-loader==0.6          # via scikit-image
 llvmlite==0.49.0          # via numba
 matplotlib==3.10.9        # via -r requirements.txt
+networkx==3.7             # via scikit-image
 numba==0.67.0             # via -r requirements.txt
-numpy==2.4.6              # via contourpy, laspy, matplotlib, numba, pandas, rasterio, shapely, -r requirements.txt
-packaging==26.2           # via matplotlib, pyinstaller, pyinstaller-hooks-contrib
+numpy==2.4.6              # via contourpy, imageio, laspy, matplotlib, numba, pandas, rasterio, scikit-image, scipy, shapely, tifffile, -r requirements.txt
+packaging==26.2           # via imageio, lazy-loader, matplotlib, pyinstaller, pyinstaller-hooks-contrib, scikit-image
 pandas==3.0.3             # via -r requirements.txt
 pefile==2024.8.26         # via pyinstaller
-pillow==12.2.0            # via matplotlib, -r requirements.txt
+pillow==12.2.0            # via imageio, matplotlib, scikit-image, -r requirements.txt
 pyinstaller==6.21.0       # via -r requirements-desktop.txt
 pyinstaller-hooks-contrib==2026.6  # via pyinstaller
 pyparsing==3.3.2          # via matplotlib, rasterio
@@ -35,8 +38,11 @@ pyside6-essentials==6.11.1  # via pyside6, pyside6-addons
 python-dateutil==2.9.0.post0  # via matplotlib, pandas
 pywin32-ctypes==0.2.3     # via pyinstaller
 rasterio==1.5.0           # via -r requirements.txt
+scikit-image==0.26.0      # via -r requirements.txt
+scipy==1.18.1             # via scikit-image, -r requirements.txt
 setuptools==82.0.1        # via pyinstaller
 shapely==2.1.2            # via -r requirements.txt
 shiboken6==6.11.1         # via pyside6, pyside6-addons, pyside6-essentials
 six==1.17.0               # via python-dateutil
+tifffile==2026.12.12      # via scikit-image
 tzdata==2026.2            # via pandas
