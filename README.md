@@ -13,7 +13,7 @@ machine — no web server, no browser, no internet.
 - Terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
 - Analytical point-density estimate with optional CHM vegetation thinning (the CHM is validated against the DTM before use)
 - Scan frequency derived for a square (isotropic) point pattern from the flight geometry (AGL, speed, pulse rate, FOV), clamped to the mirror's 50–400 lines/s
-- **Paper C plan** mode: curved contour lines that climb and descend at fixed rates, split into scans (one scan = one flight); every setting editable, figures and charts per scan and line, line editing, 3-D view, flight files (see [Paper C planner](#paper-c-planner))
+- **Paper C plan** mode: curved contour lines with calm altitudes (few, gentle changes of vertical speed), kept inside the first MTA zone, split into scans (one scan = one flight); every setting editable, figures and charts per scan and line, line editing, 3-D view, flight files (see [Paper C planner](#paper-c-planner))
 - HELIOS++ LiDAR simulation to validate density (runs off the UI thread)
 - Under-density overlay colour-coded by failure cause — beyond scanner range (red), occlusion shadow (purple), thin/under-target (orange), not covered (grey) — with a "why cells fail" legend; HELIOS voids in red
 - Export waypoints as GeoJSON or CSV; save HELIOS trajectory / survey XML

@@ -2,6 +2,7 @@
 (k, i0, i1): samples i0..i1 of flown line k."""
 import numpy as np
 
+from . import calm
 from .density import contribution
 from .lines import pair_overlap
 
@@ -84,6 +85,9 @@ def describe(P, scan, pieces=None):
     total = P.density["rho"][cells]
     overlaps = part_overlaps(P, parts)
     lows = [float(np.nanmin(o)) for _, _, _, o in overlaps]
+    lift = [(calm.changes(q["z"], q["v"], P.p.du), calm.figures(q["z"], q["v"], P.p.du))
+            for q in pieces if q["kind"] == "line"]
+    peak = max((float(np.abs(a).max()) for _, (_, a) in lift if len(a)), default=0.0)
     kinds = [k for q in pieces if q["kind"] == "line" for k in q["kinds"]]
     n = max(1, len(kinds))
     return dict(
@@ -92,6 +96,8 @@ def describe(P, scan, pieces=None):
         speed=(min(speeds), max(speeds)),
         altitude=(float(z[on].min()), float(z[on].max())),
         agl=(float(agl.min()), float(agl.mean()), float(agl.max())),
+        changes=sum(c for (c, _), _ in lift), az_max=peak,
+        vz=(min(float(w.min()) for _, (w, _) in lift), max(float(w.max()) for _, (w, _) in lift)),
         level=kinds.count("F") / n, climb=kinds.count("C") / n, descent=kinds.count("D") / n,
         overlap=min(lows) if lows else None, overlaps=overlaps,
         area=len(cells) * P.p.dens_cell ** 2,

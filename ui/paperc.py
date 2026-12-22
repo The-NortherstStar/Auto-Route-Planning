@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from lidarplan import calm
 from lidarplan.missions import path_lines
 from lidarplan.pipeline import run
 from lidarplan.progress import Cancelled, cancel_scope
@@ -157,6 +158,10 @@ def summary_html(res, name=''):
             ('&nbsp;&nbsp;on lines', f'{lines:.1f} min'),
             ('&nbsp;&nbsp;in turns', f'{turns:.1f} min'),
             (f'Area at ≥ {p.rho:.0f} pts/m²', f"{100 * P.density['share']:.1f}%")]
+    n = sum(L.prof.get('changes', 0) if p.calm else calm.changes(L.z, L.prof['v'], p.du)[0] for L in P.flown)
+    rows.append(('Vertical speed changed', f'{n} times'))
+    if P.mta is not None:
+        rows.append(('Pulses past MTA zone 1', f"{100 * P.mta['share']:.1f}%"))
     out = ['<table cellspacing=6>']
     out += [f'<tr><td>{k}</td><td><b>{v}</b></td></tr>' for k, v in rows]
     out.append('</table>')

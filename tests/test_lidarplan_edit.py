@@ -19,6 +19,7 @@ from types import SimpleNamespace                                           # no
 
 from helios_export import export_surveys, scan_route                        # noqa: E402
 from lidarplan import edit                                                  # noqa: E402
+from lidarplan.calm import figures                                          # noqa: E402
 from lidarplan.density import line_contrib                                  # noqa: E402
 from lidarplan.export import build_zip, kml                                 # noqa: E402
 from lidarplan.lines import curvature, resample                             # noqa: E402
@@ -39,9 +40,9 @@ def folder():
         yield d
 
 
-@pytest.fixture(scope='module')
-def plan(folder):
-    return run(hexagon(), write_dtm(os.path.join(folder, 'd.tif')), **quiet)
+@pytest.fixture(scope='module', params=[1, 0], ids=['calm', 'paper-c'])
+def plan(folder, request):
+    return run(hexagon(), write_dtm(os.path.join(folder, 'd.tif')), Params(calm=request.param), **quiet)
 
 
 # ------------------------------------------------------------ density of curved, climbing lines
@@ -109,8 +110,13 @@ def _rules_hold(P):
             continue
         assert (e['z'] - P.T.h(e['xy'][:, 0], e['xy'][:, 1])).min() >= p.hlo - 0.01
         step = np.hypot(*np.diff(e['xy'], axis=0).T)
-        vz = np.round(np.diff(e['z']) / p.du * e['v'], 2)
-        assert set(np.unique(vz)) <= {0.0, round(p.wup, 2), round(-p.wdn, 2)} and step.max() < p.du + 0.05
+        assert step.max() < p.du + 0.05
+        vz = np.diff(e['z']) / p.du * e['v']
+        if p.calm:
+            assert -p.wdn - 0.01 <= vz.min() and vz.max() <= p.wup + 0.01
+            assert np.abs(figures(e['z'], e['v'], p.du)[1]).max() <= p.azmax * 1.02
+        else:
+            assert set(np.unique(np.round(vz, 2))) <= {0.0, round(p.wup, 2), round(-p.wdn, 2)}
     assert sum(1 for e in P.path if e['kind'] == 'line') == len(P.lines) == len(P.flown)
     assert max(s['time'] for s in P.scans) <= p.K + 1e-6
 
@@ -228,7 +234,7 @@ def test_plan_with_regions(folder):
 def test_side_valley_gets_its_own_line(folder):
     dtm = write_grid(os.path.join(folder, 'gully.tif'), gully)
     poly = box_around(450, 450)
-    plain, P = run(poly, dtm, **quiet), run(poly, dtm, Params(corridors=1), **quiet)
+    plain, P = run(poly, dtm, Params(calm=0), **quiet), run(poly, dtm, Params(calm=0, corridors=1), **quiet)
     assert not any(L.valley for L in plain.lines)
     valley = [L for L in P.lines if L.valley]
     assert len(valley) == 1 and len(P.lines) == len(plain.lines) + 1

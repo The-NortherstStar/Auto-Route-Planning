@@ -1,4 +1,6 @@
 """Settings of the Paper C planner: every field of lidarplan's Params, with its default."""
+from dataclasses import replace
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QToolButton,
@@ -14,10 +16,22 @@ from .collapsible import CollapsibleSection
 SECTIONS = [
     ('Survey targets', [
         ('rho', 1, 5000, 0, 10, 'Points per m² of surface that every cell should reach.'),
-        ('hlo', 10, 1000, 1, 5, 'Lines never fly lower than this above the ground.'),
-        ('hhi', 10, 1500, 1, 5, 'Lines stay below this above the ground unless the terrain is too steep.'),
+        ('hlo', 10, 1000, 1, 5, 'Lines never fly lower than this above the ground. Used with Calm altitude off.'),
+        ('hhi', 10, 1500, 1, 5, 'Lines stay below this above the ground unless the terrain is too steep. Used with Calm altitude off.'),
         ('omega', 0, 0.5, 2, 0.05, 'Smallest side overlap between neighbouring lines (0.2 = 20 %).'),
         ('qstar', 0.5, 1, 2, 0.01, 'Share of the ground between two lines that must reach the density target.'),
+    ]),
+    ('Lift', [
+        ('calm', 0, 1, 0, 1, 'Change the vertical speed as little as possible: long steady stretches, gentle '
+                             'changes, anywhere within the allowed difference from the desired height. '
+                             'Off = Paper C: level pieces and ramps at the full climb rate, close to the ground.'),
+        ('h', 10, 1000, 1, 5, 'Height above ground to aim for.'),
+        ('htol', 0.02, 0.6, 2, 0.05, 'How far a line may be from the desired height (0.3 = 30 % lower or higher).'),
+        ('azmax', 0.02, 3, 2, 0.05, 'Vertical speed never changes faster than this.'),
+        ('mta', 0, 1, 0, 1, 'Keep the scan fan where a pulse returns before the next one is sent '
+                            '(range below c / 2 / pulse rate), as far as the terrain allows. Ground '
+                            'beyond that does not count towards the density.'),
+        ('mta_margin', 0, 0.3, 2, 0.01, 'Stay this much inside the MTA range (0.05 = 5 %).'),
     ]),
     ('Scanner', [
         ('fp', 10_000, 5_000_000, 0, 50_000, 'Laser pulses per second.'),
@@ -27,8 +41,8 @@ SECTIONS = [
     ('Drone', [
         ('vmin', 0.5, 50, 1, 0.5, 'Slowest line speed the planner may choose.'),
         ('vmax', 0.5, 50, 1, 0.5, 'Fastest line speed the planner may choose.'),
-        ('wup', 0.1, 20, 2, 0.1, 'Vertical speed of every climb along a line.'),
-        ('wdn', 0.1, 20, 2, 0.1, 'Vertical speed of every descent along a line.'),
+        ('wup', 0.1, 20, 2, 0.1, 'Fastest climb along a line.'),
+        ('wdn', 0.1, 20, 2, 0.1, 'Fastest descent along a line.'),
         ('rt', 1, 500, 0, 5, 'Radius of the turns between lines.'),
     ]),
     ('Scans', [
@@ -67,7 +81,9 @@ SECTIONS = [
         ('dens_cell', 1, 50, 1, 1, 'Cell size of the density check.'),
     ]),
 ]
-SWITCHES = ('regions', 'corridors')
+SWITCHES = ('calm', 'mta', 'regions', 'corridors')
+ONLY_CALM = ('h', 'htol', 'azmax', 'mta', 'mta_margin')
+ONLY_PAPER = ('hlo', 'hhi')
 
 
 def _fmt(v, decimals):
@@ -116,6 +132,7 @@ class SettingsPanel(QWidget):
             self.sections[title] = sec
             v.addWidget(sec)
         self.sections['Survey targets'].set_expanded(True)
+        self.sections['Lift'].set_expanded(True)
         self.btn_reset = QPushButton('Reset all to defaults')
         self.btn_reset.clicked.connect(self.reset_all)
         v.addWidget(self.btn_reset)
@@ -181,18 +198,26 @@ class SettingsPanel(QWidget):
     def is_default(self, name):
         return abs(self.value(name) - getattr(self._default, name)) < 1e-9
 
+    @staticmethod
+    def _speed(p):
+        """Step 1's line speed: at the desired height, or in Paper C's lift at the AGL ceiling."""
+        return design_speed(replace(p, hhi=p.h) if p.calm else p)
+
     def problems(self):
         """Why these settings cannot be planned with (empty = fine)."""
         p = self.params()
         out = problems(p)
-        d = design_speed(p)
+        d = self._speed(p)
         if not d['feasible']:
             out.append(f"The density target needs {d['vstar']:.1f} m/s, below the minimum speed. "
-                       'Raise the pulse rate, or lower the target, the AGL ceiling or the minimum speed.')
+                       'Raise the pulse rate, or lower the target, the height or the minimum speed.')
         return out
 
     def _refresh(self, *_):
         n = 0
+        on = self.fields['calm'].isChecked()
+        for name in ONLY_CALM + ONLY_PAPER:
+            self.fields[name].setEnabled(on == (name in ONLY_CALM))
         for name, b in self.resets.items():
             same = self.is_default(name)
             n += not same
@@ -205,7 +230,7 @@ class SettingsPanel(QWidget):
             self.lbl_state.setText('⚠ ' + ' '.join(bad))
             self.lbl_state.setStyleSheet('color:#e7a8a2;')
         else:
-            d = design_speed(self.params())
+            d = self._speed(self.params())
             self.lbl_state.setText(f"Line speed up to {d['v']:.1f} m/s" + (
                 f' · {n} changed' if n else ' · all defaults'))
             self.lbl_state.setStyleSheet('color:#8b96a3;')

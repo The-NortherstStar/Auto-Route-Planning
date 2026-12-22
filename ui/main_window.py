@@ -1694,7 +1694,7 @@ class MainWindow(QMainWindow):
             sizes = self.body_splitter.sizes()
             if sizes[2] < 60:
                 total = sum(sizes) or self.height()
-                self.body_splitter.setSizes([max(int(total * 0.62), total - 330), 0, 330])
+                self.body_splitter.setSizes([max(int(total * 0.6), total - 370), 0, 370])
             key = self.plan_tree.key()
             if self.plan_tree.metrics is not None:
                 self.part_chart.show_part(self.paper_plan, key, self.plan_tree.metrics)

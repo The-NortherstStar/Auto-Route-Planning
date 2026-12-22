@@ -11,6 +11,8 @@ Changes made here:
 - density counts only slopes that face the scanner, allows for scan lines fanning out in bends,
   and is measured on the lines as flown;
 - the first line starts closer to the polygon's edge where a strip would stay without points;
+- the altitude profile changes its vertical speed as little as possible within a band around the
+  desired height, inside the first MTA zone (calm); Paper C's profile (profile) is still there;
 - added: line editing (edit), figures per scan and line (metrics), terrain split (regions) and
   lines along side valleys (corridors). The last two are off by default.
 """

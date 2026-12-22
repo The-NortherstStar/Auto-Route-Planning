@@ -1,6 +1,6 @@
 """Planner parameters. Defaults follow Paper C, Table 1 (lidar_plan_engineering.pdf),
 plus the original sortie values (transit clearance 50 m, endurance 30 min, reserve 30%)."""
-from dataclasses import dataclass, asdict, fields
+from dataclasses import dataclass, asdict, fields, replace
 import math
 
 
@@ -44,6 +44,13 @@ class Params:
     endurance_min: float = 30.0
     reserve: float = 0.30
     imu_run: float = 30.0        # straight IMU run before and after each scan window [m]
+    # lift: how a line's altitude follows the ground
+    calm: float = 1.0            # 1 = least change of vertical speed; 0 = Paper C's level pieces and ramps
+    h: float = 100.0             # desired height above ground [m]
+    htol: float = 0.30           # allowed difference from it, as a share (0.3 = +-30 %)
+    azmax: float = 0.3           # largest vertical acceleration along a line [m/s2]
+    mta: float = 1.0             # 1 = keep the whole scan fan inside the first MTA zone
+    mta_margin: float = 0.05     # safety margin on the MTA range
     # terrain split and side valleys (off = one family of lines, as in Paper C)
     regions: float = 0.0         # 1 = split the polygon where the terrain turns
     region_cost: float = 1.0     # cost of a border between regions; higher = fewer regions
@@ -63,6 +70,16 @@ class Params:
     def s0(self):
         return 2.0 * self.h0 * math.tan(self.alpha) * (1.0 - self.omega)
 
+    def effective(self):
+        """The settings the planner works with: with the calm lift the height band comes from the
+        desired height, and ground beyond the first MTA zone counts as out of range."""
+        p = self
+        if p.calm:
+            p = replace(p, hlo=p.h * (1 - p.htol), hhi=p.h * (1 + p.htol))
+            if p.mta:
+                p = replace(p, rmax=min(p.rmax, 299_702_547.0 / (2 * p.fp) * (1 - p.mta_margin)))
+        return p
+
     def to_dict(self):
         return asdict(self)
 
@@ -75,6 +92,13 @@ class Params:
 def problems(p):
     """Settings that cannot work together, as short sentences (empty = fine)."""
     out = []
+    if p.calm:
+        p = p.effective()
+        edge = p.h / math.cos(p.alpha)
+        if p.mta and edge > p.rmax:
+            out.append(f"At the desired height the edge of the swath is {edge:.0f} m away, beyond the {p.rmax:.0f} m "
+                       "that stay clear of the next MTA zone at this pulse rate. Lower the pulse rate, the height "
+                       "or the scan angle.")
     if p.hlo >= p.hhi:
         out.append("The AGL floor must be below the AGL ceiling.")
     if p.vmin > p.vmax:
@@ -98,6 +122,9 @@ LABELS = {
     "dens_cell": "Density cell [m]", "transit_speed": "Transit speed [m/s]", "transit_clear": "Transit clearance [m]",
     "takeoff_climb": "Vertical take-off [m]", "endurance_min": "Endurance [min]", "reserve": "Reserve (0–1)",
     "imu_run": "IMU straight run [m]",
+    "calm": "Calm altitude", "h": "Desired height above ground [m]",
+    "htol": "Allowed height difference (0–0.6)", "azmax": "Max vertical acceleration [m/s²]",
+    "mta": "Stay in the first MTA zone", "mta_margin": "MTA safety margin (0–0.3)",
     "regions": "Split into terrain regions", "region_cost": "Region border cost",
     "corridors": "Fly along side valleys", "cor_depth": "Side valley depth [m]",
     "cor_angle": "Side valley crossing angle [deg]",

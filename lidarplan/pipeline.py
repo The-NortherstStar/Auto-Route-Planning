@@ -1,12 +1,14 @@
 """Runs the whole plan: terrain -> steps 1–7 -> sorties."""
 import copy
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 from shapely import contains_xy, transform as shapely_transform
 from shapely.geometry import Polygon
 
+from . import calm
 from .params import Params, problems
 from .terrain import build_terrain
 from .profile import design_speed, joints_of
@@ -41,6 +43,7 @@ def _run(polygon, dtm_path, params, home_src, log, progress, terrain):
     p = params or Params()
     if problems(p):
         raise ValueError(" ".join(problems(p)))
+    p = p.effective()
 
     def prog(frac, text):
         check()
@@ -82,6 +85,10 @@ def _run(polygon, dtm_path, params, home_src, log, progress, terrain):
     S1 = design_speed(p)
     P.s1 = S1
     L(f"Step 1: v* = {S1['vstar']:.2f} m/s, design speed {S1['v']:.1f} m/s, ramps +{S1['gup']:.3f} / -{S1['gdn']:.3f}, edge range {S1['edge_range']:.0f} m")
+    if p.calm and not S1["feasible"]:
+        # the top of the band is the worst case, not the rule: the target must be reachable at the
+        # desired height, and every line's own density decides its spacing and speed
+        S1 = P.s1 = dict(design_speed(replace(p, hhi=p.h)), v=p.vmin)
     if not S1["feasible"]:
         raise ValueError(f"Density target infeasible: v* = {S1['vstar']:.2f} < vmin. Levers: {S1['levers']}.")
     if not S1["range_ok"]:
@@ -199,6 +206,17 @@ def finish(P, lines, prog=lambda f, text: None):
             flags.append(dict(f, line=e["line"] + 1))
         if e["prof"].get("rule") == "R2":
             flags.append(dict(rule="R2", line=e["line"] + 1, text=f"slowed to {e['v']:.1f} m/s for steep ground"))
+    P.mta = None
+    if p.calm:
+        # share of all pulses fired over the polygon, and per line
+        per = calm.mta_share(T, flown, p)
+        fired = np.array([ln.inP.sum() / ln.prof["v"] for ln in flown], float)
+        P.mta = dict(share=float((per * fired).sum() / max(fired.sum(), 1e-9)), lines=per, range=calm.mta_range(p))
+        if P.mta["share"] > 0.001:
+            worst = ", ".join(str(k + 1) for k in np.argsort(-per)[:3] if per[k] > 0.001)
+            flags.append(dict(rule="MTA", text=f"{100 * P.mta['share']:.1f}% of the pulses reach ground beyond the first MTA "
+                              f"zone ({P.mta['range']:.0f} m), most on line {worst}: outer beams on slopes falling away. "
+                              "A lower pulse rate or a smaller scan angle avoids it"))
     P.overlaps = []
     for k in range(len(flown) - 1):
         a, b = flown[k], flown[k + 1]
@@ -278,7 +296,7 @@ def sortie_waypoints(T, s, path, p):
             for j in joints_of(e["kinds"]):
                 if i0 < j < i1:
                     idx.add(j)
-            for j in rdp(e["xy"][i0:i1 + 1], 1.0):
+            for j in rdp(np.column_stack([e["xy"], 2.0 * e["z"]])[i0:i1 + 1], 1.0):     # height to 0.5 m
                 idx.add(i0 + int(j))
             for j in sorted(idx):
                 kind = e["kinds"][min(j, len(e["kinds"]) - 1)]

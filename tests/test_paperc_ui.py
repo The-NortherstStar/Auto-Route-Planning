@@ -191,7 +191,7 @@ def test_scrolling_over_a_setting_does_not_change_it(win):
 
 def test_planning_uses_the_settings_and_they_are_remembered(win):
     s = win.settings_panel
-    for n, v in dict(rho=120, hlo=60, hhi=90, wup=3.0, K=600).items():
+    for n, v in dict(calm=0, rho=120, hlo=60, hhi=90, wup=3.0, K=600).items():
         s.set_value(n, v)
     _plan(win)
     P = win.paper_plan.plan
@@ -206,6 +206,7 @@ def test_planning_uses_the_settings_and_they_are_remembered(win):
 
 
 def test_settings_that_cannot_work_are_explained(win):
+    win.settings_panel.set_value('calm', 0)
     win.settings_panel.set_value('hlo', 120)                    # above the ceiling
     assert 'below the AGL ceiling' in win.settings_panel.lbl_state.text()
     with mock.patch('ui.main_window.QMessageBox.warning') as warn:
@@ -214,6 +215,26 @@ def test_settings_that_cannot_work_are_explained(win):
     win.settings_panel.reset_all()
     win.settings_panel.set_value('rho', 900)
     assert 'minimum speed' in win.settings_panel.lbl_state.text()
+
+
+def test_lift_settings_drive_the_plan(win):
+    s = win.settings_panel
+    assert s.fields['h'].isEnabled() and not s.fields['hlo'].isEnabled()
+    s.set_value('h', 80); s.set_value('htol', 0.2); s.set_value('azmax', 0.1)
+    _plan(win)
+    P = win.paper_plan.plan
+    assert (P.p.h, P.p.hlo, P.p.hhi) == (80, pytest.approx(64), pytest.approx(96))
+    agl = np.concatenate([L.z - L.g for L in P.flown])
+    assert agl.min() >= 63.9 and max(L.prof['az_max'] for L in P.flown) <= 0.102
+    text = win.lbl_summary.text()
+    assert 'Vertical speed changed' in text and 'MTA zone 1' in text
+    win.plan_tree.select_line(0)
+    assert 'Vertical speed' in win.plan_tree.lbl.text()
+    # pulses too fast for the height: refused, with the reason
+    s.set_value('fp', 1_800_000)
+    assert 'MTA zone' in s.lbl_state.text()
+    s.set_value('calm', 0)
+    assert s.fields['hlo'].isEnabled() and not s.fields['h'].isEnabled()
 
 
 # ------------------------------------------------------------ step 3: scans and lines
@@ -237,7 +258,9 @@ def test_tree_shows_each_scan_and_line(win):
         assert part in text, part
     # map: its own ground density and a highlight; chart: profile, height above ground, overlap
     assert win.mapview._part_item is not None and win.mapview._pass_highlight_item is not None
-    altitude, agl, overlap = win.part_chart.axes
+    altitude, agl, vertical, overlap = win.part_chart.axes
+    vz = vertical.lines[1].get_ydata()
+    assert np.nanmin(vz) == pytest.approx(m['vz'][0], abs=0.02) and np.nanmax(vz) == pytest.approx(m['vz'][1], abs=0.02)
     x, z = next(ln for ln in altitude.lines if ln.get_label() == 'Flight').get_data()
     assert np.allclose(z, m['profile'][2]) and x[-1] == pytest.approx(m['length'], abs=1)
     assert np.allclose(agl.lines[0].get_ydata(), m['profile'][2] - m['profile'][1])

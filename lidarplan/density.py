@@ -6,6 +6,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from shapely import contains_xy
 
+from . import calm
 from .profile import floor01
 from .lines import facing_cosine, pair_overlap, turn_rate
 from .progress import check
@@ -103,6 +104,10 @@ def reprofile_slowed(T, lines, new_v, p, log=print):
         if new_v[k] >= L.prof["v"] - 1e-9:
             continue
         old = L.prof
+        if p.calm:                          # slower only makes the same altitudes calmer
+            L.prof = calm.describe(dict(old), L.g, float(new_v[k]), p)
+            log(f"Line {k+1} slowed to {new_v[k]:.1f} m/s")
+            continue
         chosen = None
         for slack in (0, 2, 4, 6):
             pr = L.solve(p, new_v[k], floor=old["z"] - slack, min_flat=50.0)

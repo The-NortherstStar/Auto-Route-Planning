@@ -8,6 +8,7 @@ from scipy.spatial import cKDTree
 from shapely import contains_xy
 from skimage.measure import find_contours
 
+from . import calm
 from .profile import solve_line
 from .progress import check
 
@@ -195,9 +196,10 @@ class Line:
     profile is solved again, in either direction. region: number of the terrain region the
     line belongs to. valley: True for a line along a side valley."""
 
-    def __init__(self, c, xy, nrm, g, prof, inP, floor=None, ceil=None, region=0, valley=False):
+    def __init__(self, c, xy, nrm, g, prof, inP, floor=None, ceil=None, region=0, valley=False, cap=None):
         self.c, self.xy, self.nrm, self.g, self.inP = c, xy, nrm, g, inP
         self.floor, self.ceil, self.region, self.valley = floor, ceil, region, valley
+        self.cap = cap               # altitude above which the fan leaves the first MTA zone, or None
         self.speed = None            # speed set by hand [m/s], or None
         self.lift = 0.0              # height band raised by hand [m]
         self.fixed_limits = floor is not None or ceil is not None      # limits set by the planner
@@ -215,6 +217,7 @@ class Line:
         self._prof = prof
         self._back = None            # profile for flying it the other way
         self._flown_back = None      # and that line as flown
+        self._mta = None             # share of pulses beyond the first MTA zone
         self._contrib = None         # (cells, contribution), kept by density.contribution
 
     @property
@@ -233,6 +236,8 @@ class Line:
         """Altitude profile at speed v within the line's own limits."""
         if self.floor is not None:
             floor = self.floor if floor is None else np.maximum(floor, self.floor)
+        if p.calm:
+            return calm.profile(self.g, p, v, floor=floor, ceil=self.ceil, cap=self.cap)
         return solve_line(self.g, p, v, floor=floor, refine=refine, min_flat=min_flat, ceil=self.ceil)
 
     def profile(self, direction, p):
@@ -242,7 +247,11 @@ class Line:
         if self._back is None:
             def rev(a):
                 return None if a is None else a[::-1].copy()
-            back = solve_line(rev(self.g), p, self.prof["v"], floor=rev(self.floor), ceil=rev(self.ceil))
+            if p.calm:
+                back = calm.reverse(self.prof, self.g, p) or calm.profile(
+                    rev(self.g), p, self.prof["v"], floor=rev(self.floor), ceil=rev(self.ceil), cap=rev(self.cap))
+            else:
+                back = solve_line(rev(self.g), p, self.prof["v"], floor=rev(self.floor), ceil=rev(self.ceil))
             if back is None:
                 back = dict(self.prof)
                 back["z"] = self.prof["z"][::-1]
@@ -266,9 +275,9 @@ class Line:
 
 def make_line(T, xy, poly, p, v, c=0.0, floor=None, ceil=None, refine=True, region=0, valley=False):
     """A line along the ground track xy (already spaced p.du), or None if it cannot be flown."""
-    g = T.h(xy[:, 0], xy[:, 1])
-    L = Line(c, xy, normals_left(xy), g, None, contains_xy(poly, xy[:, 0], xy[:, 1]),
-             floor=floor, ceil=ceil, region=region, valley=valley)
+    g, nrm = T.h(xy[:, 0], xy[:, 1]), normals_left(xy)
+    L = Line(c, xy, nrm, g, None, contains_xy(poly, xy[:, 0], xy[:, 1]), floor=floor, ceil=ceil,
+             region=region, valley=valley, cap=calm.mta_ceiling(T, xy, nrm, g, p) if p.calm and p.mta else None)
     prof = L.solve(p, v, refine=refine)
     if prof is None:
         return None
@@ -313,12 +322,10 @@ def build_line(T, G, poly, c, p, v, refine=False):
         return map_coordinates(phi, [[(y - T.y0) / T.res], [(x - T.x0) / T.res]], order=1)[0]
     if phi_at(*(xy[mid] + e * nrm[mid])) < phi_at(*(xy[mid] - e * nrm[mid])):
         nrm = -nrm
-    g = T.h(xy[:, 0], xy[:, 1])
-    prof = solve_line(g, p, v, refine=refine)
-    if prof is None:
-        return None
-    inP = contains_xy(poly, xy[:, 0], xy[:, 1])
-    return Line(c, xy, nrm, g, prof, inP)
+    L = make_line(T, xy, poly, p, v, c=c, refine=refine)
+    if L is not None:
+        L.nrm = nrm
+    return L
 
 
 # ------------------------------------------------------------ pair tests

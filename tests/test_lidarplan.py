@@ -159,7 +159,7 @@ def _plan():
     with tempfile.TemporaryDirectory() as d:
         dtm = write_dtm(os.path.join(d, "d.tif"), 2039)
         x, y = hexagon(epsg=2039)[3]
-        P = run(hexagon(epsg=2039), dtm, home=(x - 200, y), progress=lambda f, s: steps.append(f), **quiet)
+        P = run(hexagon(epsg=2039), dtm, Params(calm=0), home=(x - 200, y), progress=lambda f, s: steps.append(f), **quiet)
     return P, steps
 
 

@@ -40,6 +40,8 @@ def metrics_rows(m, target):
         ('Side overlap, lowest', '–' if m['overlap'] is None else f"{100 * m['overlap']:.0f}%"),
         ('Altitude', f'{a0:.0f}–{a1:.0f} m'),
         ('Above ground', f'{g0:.0f}–{g1:.0f} m (mean {gm:.0f})'),
+        ('Vertical speed', f"{m['vz'][0]:+.1f} to {m['vz'][1]:+.1f} m/s"),
+        ('… changed', 'never' if not m['changes'] else f"{m['changes']} times, at most {m['az_max']:.2f} m/s²"),
         ('Speed', f'{lo:.1f} m/s' if hi - lo < 0.05 else f'{lo:.1f}–{hi:.1f} m/s'),
         ('Time', _min(m['time'])),
         ('Length', f"{m['length']:,.0f} m"),
@@ -209,7 +211,7 @@ class PartChart(QWidget):
         self.lbl = QLabel()
         self.lbl.setStyleSheet(f'color:{self.MUTED};')
         v.addWidget(self.lbl)
-        self.fig = Figure(figsize=(8, 3.4), dpi=100)
+        self.fig = Figure(figsize=(8, 4), dpi=100)
         self.fig.patch.set_facecolor('#232629')
         self.canvas = FigureCanvas(self.fig)
         self.canvas.mpl_connect('motion_notify_event', self._hover)
@@ -247,10 +249,10 @@ class PartChart(QWidget):
         P = res.plan
         d, g, z, on = m['profile']
         name = f"Scan {P.scans[key[1]]['index']}" if key[0] == 'scan' else f"Line {m['lines'][0]}"
-        self._title = f'{name}: altitude, height above ground and side overlap along the flight'
+        self._title = f'{name}: altitude, height above ground, vertical speed and side overlap along the flight'
         self.lbl.setText(self._title)
         self.fig.clear()
-        grid = self.fig.add_gridspec(3, 1, height_ratios=(2.2, 1, 1), left=0.06, right=0.99, top=0.97,
+        grid = self.fig.add_gridspec(4, 1, height_ratios=(2, 1, 1, 1), left=0.06, right=0.99, top=0.97,
                                      bottom=0.14, hspace=0.12)
         a = self._ax(grid[0], 'Altitude m')
         a.fill_between(d, g, g.min() - 15, color=self.GROUND, alpha=0.55, lw=0, label='Ground')
@@ -262,15 +264,28 @@ class PartChart(QWidget):
         b = self._ax(grid[1], 'AGL m', a)
         b.axhspan(P.p.hlo, P.p.hhi, color=self.BAND, alpha=0.35, lw=0)
         b.plot(d, z - g, color=self.FLIGHT, lw=1.6)
-        c = self._ax(grid[2], 'Overlap %', a)
+        w = self._ax(grid[2], 'Vert. m/s', a)
+        w.axhline(0, color=self.MUTED, lw=0.8)
+        step = np.maximum(np.diff(d), 1e-9)
+        line = on[1:] & on[:-1] & (np.diff(d) > 1e-6)
+        speed = np.interp(d[1:], d[on], self._speeds(P, m, key)[on]) if on.any() else np.zeros(len(step))
+        w.step(d[1:], np.where(line, np.diff(z) / step * speed, np.nan), color=self.FLIGHT, lw=1.6)
+        c = self._ax(grid[3], 'Overlap %', a)
         self._overlaps(P, m, c)
-        for ax in (a, b):
+        for ax in (a, b, w):
             ax.tick_params(labelbottom=False)
         c.set_xlabel('Distance flown (m)', color=self.INK, fontsize=8)
         a.set_xlim(d[0], d[-1])
         self._legend(a)
-        self._data, self.axes = (d, g, z, on), (a, b, c)
+        self._data, self.axes = (d, g, z, on), (a, b, w, c)
         self.canvas.draw_idle()
+
+    @staticmethod
+    def _speeds(P, m, key):
+        """Speed along the ground per sample of the profile (0 in turns)."""
+        pieces = P.scans[key[1]]['pieces']
+        pieces = pieces if key[0] == 'scan' else [pieces[key[2]]]
+        return np.concatenate([np.full(len(q['xy']), q.get('v', 0.0)) for q in pieces])
 
     def _overlaps(self, P, m, ax):
         named = set()

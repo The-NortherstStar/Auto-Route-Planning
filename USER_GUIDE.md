@@ -102,8 +102,18 @@ Set **Planning mode** to **Paper C plan**, then click **Plan with Paper C**. Pla
 under a minute to several minutes, depending on the area. The map can be panned and zoomed
 meanwhile, and **Cancel** stops it and keeps what was there before.
 
-- Lines follow the terrain's contours and may curve. Along a line the altitude is level, climbs
-  or descends at one fixed rate each, at one steady speed.
+- Lines follow the terrain's contours and may curve, each at one steady speed.
+- **Lift.** A steady climb does not disturb the IMU; changing the vertical speed does. So a line
+  does not follow the ground: anywhere within 30 % of the desired height is equally good, and the
+  altitude changes its vertical speed as seldom and as gently as possible (at most 0.3 m/s²).
+  Height is made up in the turns. The *Lift* settings hold the desired height, the allowed
+  difference and the acceleration limit. Turning *Calm altitude* off gives Paper C's own lift:
+  level pieces and full-rate ramps close to the ground.
+- **MTA zones.** A pulse that returns after the next one is sent has an ambiguous range. The lift
+  keeps the scan fan inside the first zone (250 m at 600 kHz, less a 5 % margin) as far as the
+  terrain allows. On slopes that fall away, the outermost beams may pass it at any height;
+  **Results** shows the share of such pulses, and they do not count towards the density. A lower
+  pulse rate or a smaller scan angle reduces them.
 - The polygon is split into **scans**; one scan is one flight. Each has its own colour, with its
   number where it starts. Turns are thin dashed lines. Where a line is cut between two scans, the
   second one repeats the last part of it.
@@ -121,7 +131,7 @@ does. Settings are remembered. Two are off by default:
 **Looking at the plan.** In **Results**, select a scan or a line to see its own density, side
 overlap, altitude, height above ground, speed and time. The map colours the ground by the density
 of that part alone (orange to red: below the target; blue: at or above it), and a chart under the
-map shows its altitude profile, height above ground and side overlap. With *Whole plan* selected,
+map shows its altitude profile, height above ground, vertical speed and side overlap. With *Whole plan* selected,
 the map marks only the ground that stays below the target. **Check** lists what needs a look.
 **3-D view** (Ctrl+3) shows terrain and flight; choose one scan and move the slider to fly along it.
 
