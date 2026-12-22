@@ -96,6 +96,24 @@ the current inputs.
 > estimate is fast and meant for iterating; confirm with HELIOS++ before trusting
 > a marginal result.
 
+### Paper C plan
+
+Set **Planning mode** to **Paper C plan**, then click **Plan with Paper C**. Planning takes from
+under a minute to several minutes, depending on the area. The map can be panned and zoomed
+meanwhile, and **Cancel** stops it and keeps what was there before.
+
+- Lines follow the terrain's contours and may curve. Along a line the altitude is level, climbs
+  at +2.5 m/s or descends at −1.5 m/s, at one steady speed.
+- The polygon is split into **scans**; one scan is one flight. Each has its own colour, with its
+  number where it starts. Turns are thin dashed lines. Where a line is cut between two scans, the
+  second one repeats the last 50 m.
+- **Results** shows the lines, the scans, the time (without take-off, transit and landing) and the
+  share of the area that meets the density target. **Check** lists what needs a look.
+- Hover a line to see its scan, speed and altitude.
+
+The settings are fixed for now and are listed in the sidebar. Route editing, the elevation
+profile and export work only with constant-altitude routes.
+
 ---
 
 ## 6. Validate with HELIOS++ (optional)

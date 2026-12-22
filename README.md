@@ -13,6 +13,7 @@ machine — no web server, no browser, no internet.
 - Terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
 - Analytical point-density estimate with optional CHM vegetation thinning (the CHM is validated against the DTM before use)
 - Scan frequency derived for a square (isotropic) point pattern from the flight geometry (AGL, speed, pulse rate, FOV), clamped to the mirror's 50–400 lines/s
+- **Paper C plan** mode: curved contour lines that climb and descend at fixed rates, split into scans (one scan = one flight), with its own density check (see [Paper C planner](#paper-c-planner))
 - HELIOS++ LiDAR simulation to validate density (runs off the UI thread)
 - Under-density overlay colour-coded by failure cause — beyond scanner range (red), occlusion shadow (purple), thin/under-target (orange), not covered (grey) — with a "why cells fail" legend; HELIOS voids in red
 - Export waypoints as GeoJSON or CSV; save HELIOS trajectory / survey XML
@@ -44,6 +45,14 @@ python desktop.py
 
 HELIOS++ is bundled into the packaged app (see Packaging). For development,
 `src/helios_setup.py` can download and install it on an internet-connected machine.
+
+## Paper C planner
+
+The `lidarplan/` package is the planner written by
+[TamirHB4](https://github.com/TamirHB4/lidarplan), following the engineering paper it calls
+"Paper C". It was imported here as a package of the app, without its web server and web page;
+`lidarplan/__init__.py` lists what was changed. It plans from the DTM opened in the app, in any
+coordinate system rasterio reads, with no internet.
 
 ## Packaging (standalone .exe)
 
