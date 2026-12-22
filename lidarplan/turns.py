@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 
-from .profile import solve_line
+from .progress import check
 
 TWO_PI = 2 * math.pi
 
@@ -86,24 +86,12 @@ def heading(a, b):
     return math.atan2(b[1] - a[1], b[0] - a[0])
 
 
-def flight(L, direction, prof):
+def flight(L, direction, p):
     """A line as flown: arrays in flight order."""
-    xy = L.xy if direction == 0 else L.xy[::-1]
-    g = L.g if direction == 0 else L.g[::-1]
-    s = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
-    return dict(xy=xy, g=g, z=prof["z"], kinds=prof["kinds"], v=prof["v"], s=s, links=prof["links"],
-                prof=prof, dir=direction)
-
-
-def both_directions(L, p):
-    fwd = L.prof
-    rev = solve_line(L.g[::-1].copy(), p, L.prof["v"], refine=True)
-    if rev is None:
-        rev = dict(fwd)
-        rev["z"] = fwd["z"][::-1]
-        rev["kinds"] = [{"C": "D", "D": "C"}.get(k, k) for k in fwd["kinds"][::-1]]
-    rev.setdefault("flags", [])
-    return [fwd, rev]
+    F = L.flown(direction, p)
+    prof = F.prof
+    return dict(xy=F.xy, g=F.g, z=prof["z"], kinds=prof["kinds"], v=prof["v"], s=F.s, links=prof["links"],
+                prof=prof, dir=direction, obj=F)
 
 
 def turn_between(fa, fb, p):
@@ -118,8 +106,10 @@ def turn_between(fa, fb, p):
 
 def order_and_turns(T, lines, p, log=print):
     """Two-state DP over directions; returns the unrolled path (lines and turns with times)."""
-    profs = [both_directions(L, p) for L in lines]
-    fl = [[flight(L, d, profs[k][d]) for d in (0, 1)] for k, L in enumerate(lines)]
+    fl = []
+    for L in lines:
+        check()
+        fl.append([flight(L, d, p) for d in (0, 1)])
     n = len(lines)
     cost = np.array([[f["links"] * 1e-3 for f in fl[0]]])
     back = []
@@ -160,7 +150,7 @@ def order_and_turns(T, lines, p, log=print):
             t += tr["time"]
         dur = f["s"][-1] / f["v"]
         path.append(dict(kind="line", line=k, dir=dirs[k], xy=f["xy"], z=f["z"], g=f["g"], kinds=f["kinds"],
-                         v=f["v"], s=f["s"], links=f["links"], prof=f["prof"], t0=t, t1=t + dur, length=f["s"][-1]))
+                         v=f["v"], s=f["s"], links=f["links"], prof=f["prof"], obj=f["obj"], t0=t, t1=t + dur, length=f["s"][-1]))
         t += dur
     log(f"Directions chosen; {n} lines, {sum(1 for e in path if e['kind']=='turn')} turns, total {t/60:.1f} min")
     return path

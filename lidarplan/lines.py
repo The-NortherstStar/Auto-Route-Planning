@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 from scipy.fft import dctn, idctn
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, gaussian_filter1d
 from scipy.spatial import cKDTree
 from shapely import contains_xy
 from skimage.measure import find_contours
@@ -13,11 +13,17 @@ from .progress import check
 
 
 # ------------------------------------------------------------ line field + guide
-def guide_function(T, poly, p, log=print):
+def guide_function(T, poly, p, log=print, only_inside=False):
+    """Line field and guide surface phi. only_inside: use just the slopes in and near the
+    polygon (for one region of a split), so that neighbouring terrain does not bend the lines."""
     res = T.res
     sig = (p.lam / 2) / res
     gl = gaussian_filter(T.z, sig, mode="nearest")
     gy, gx = np.gradient(gl, res)
+    X, Y = grid_xy(T)
+    if only_inside:
+        near = contains_xy(poly.buffer(50), X, Y)
+        gx, gy = gx * near, gy * near
     Jxx = gaussian_filter(gx * gx, sig, mode="nearest")
     Jxy = gaussian_filter(gx * gy, sig, mode="nearest")
     Jyy = gaussian_filter(gy * gy, sig, mode="nearest")
@@ -26,7 +32,6 @@ def guide_function(T, poly, p, log=print):
     mag = np.hypot(d2x, d2y) + 1e-12
     mu = Jxx + Jyy
     # global direction from J summed over the polygon
-    X, Y = grid_xy(T)
     inP = contains_xy(poly, X, Y)
     gx2, gy2 = d2x[inP].sum(), d2y[inP].sum()
     th_g = 0.5 * math.atan2(gy2, gx2)
@@ -98,8 +103,15 @@ def curvature(xy):
     return k
 
 
+def turn_rate(xy):
+    """Signed curvature [1/m] per sample, positive in a left turn, smoothed over the grid-scale
+    noise of a traced line."""
+    if len(xy) < 5:
+        return np.zeros(len(xy))
+    return gaussian_filter1d(curvature(xy), 4, mode="nearest")
+
+
 def smooth_curvature(xy, rmin, ds=5.0, iters=4000):
-    from scipy.ndimage import gaussian_filter1d
     xy = resample(xy, ds)
     if len(xy) < 5:
         return xy
@@ -176,11 +188,34 @@ def point_density(T, P3, Q, v, p):
 
 # ------------------------------------------------------------ one candidate line
 class Line:
-    def __init__(self, c, xy, nrm, g, prof, inP):
-        self.c, self.xy, self.nrm, self.g, self.prof, self.inP = c, xy, nrm, g, prof, inP
+    """One survey line: ground track xy (every p.du metres), left normals, ground g and the
+    altitude profile prof for flying it from xy[0] to xy[-1].
+
+    floor / ceil: extra altitude limits per sample (None = the usual ones), kept whenever the
+    profile is solved again, in either direction. region: number of the terrain region the
+    line belongs to. valley: True for a line along a side valley."""
+
+    def __init__(self, c, xy, nrm, g, prof, inP, floor=None, ceil=None, region=0, valley=False):
+        self.c, self.xy, self.nrm, self.g, self.inP = c, xy, nrm, g, inP
+        self.floor, self.ceil, self.region, self.valley = floor, ceil, region, valley
+        self.speed = None            # speed set by hand [m/s], or None
+        self.lift = 0.0              # height band raised by hand [m]
+        self.fixed_limits = floor is not None or ceil is not None      # limits set by the planner
+        self.prof = prof
         self.s = np.arange(len(xy)) * 0.0
         if len(xy) > 1:
             self.s = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+
+    @property
+    def prof(self):
+        return self._prof
+
+    @prof.setter
+    def prof(self, prof):
+        self._prof = prof
+        self._back = None            # profile for flying it the other way
+        self._flown_back = None      # and that line as flown
+        self._contrib = None         # (cells, contribution), kept by density.contribution
 
     @property
     def length(self):
@@ -193,6 +228,52 @@ class Line:
     @property
     def P3(self):
         return np.column_stack([self.xy, self.z])
+
+    def solve(self, p, v, floor=None, refine=True, min_flat=0.0):
+        """Altitude profile at speed v within the line's own limits."""
+        if self.floor is not None:
+            floor = self.floor if floor is None else np.maximum(floor, self.floor)
+        return solve_line(self.g, p, v, floor=floor, refine=refine, min_flat=min_flat, ceil=self.ceil)
+
+    def profile(self, direction, p):
+        """Profile for flying the line forwards (0) or backwards (1), arrays in flight order."""
+        if direction == 0:
+            return self.prof
+        if self._back is None:
+            def rev(a):
+                return None if a is None else a[::-1].copy()
+            back = solve_line(rev(self.g), p, self.prof["v"], floor=rev(self.floor), ceil=rev(self.ceil))
+            if back is None:
+                back = dict(self.prof)
+                back["z"] = self.prof["z"][::-1]
+                back["kinds"] = [{"C": "D", "D": "C"}.get(k, k) for k in self.prof["kinds"][::-1]]
+            back.setdefault("flags", [])
+            self._back = back
+        return self._back
+
+    def flown(self, direction, p):
+        """The line as flown in the given direction."""
+        if direction == 0:
+            return self
+        if self._flown_back is not None:
+            return self._flown_back
+        F = Line(self.c, self.xy[::-1], -self.nrm[::-1], self.g[::-1], self.profile(1, p), self.inP[::-1],
+                 region=self.region, valley=self.valley)
+        F.speed, F.lift = self.speed, self.lift
+        self._flown_back = F
+        return F
+
+
+def make_line(T, xy, poly, p, v, c=0.0, floor=None, ceil=None, refine=True, region=0, valley=False):
+    """A line along the ground track xy (already spaced p.du), or None if it cannot be flown."""
+    g = T.h(xy[:, 0], xy[:, 1])
+    L = Line(c, xy, normals_left(xy), g, None, contains_xy(poly, xy[:, 0], xy[:, 1]),
+             floor=floor, ceil=ceil, region=region, valley=valley)
+    prof = L.solve(p, v, refine=refine)
+    if prof is None:
+        return None
+    L.prof = prof
+    return L
 
 
 def build_line(T, G, poly, c, p, v, refine=False):
@@ -306,14 +387,24 @@ def choose_lines(T, G, poly, p, v, log=print, progress=None):
     vals = phi[G["inP"]]
     cmin, cmax = float(vals.min()), float(vals.max())
     flags = []
-    gaps = []
-    c = cmin + 0.5
-    L0 = build_line(T, G, poly, c, p, v)
+    # half a spacing in from the edge; closer where steep ground makes that swath too narrow
+    L0 = None
+    for part in (0.5, 0.4, 0.3, 0.2, 0.1, 0.02):
+        check()
+        L = build_line(T, G, poly, cmin + part, p, v)
+        if L is None:
+            continue
+        L0 = L0 or L
+        if covered_beyond(T, G, L, poly, p, side=-1):
+            L0 = L
+            break
+    else:
+        L = None
     if L0 is None:
         raise RuntimeError("Could not build the first line; is the polygon inside the terrain?")
     lines = [L0]
-    if not covered_beyond(T, G, L0, poly, p, side=-1):
-        flags.append(dict(rule="coverage", text="first line may leave a strip uncovered at the low edge"))
+    if L is None:
+        flags.append(dict(rule="coverage", obj=L0, text="a strip of the polygon beside this line may stay uncovered"))
     delta, nbis = 0.05, 7
     while not covered_beyond(T, G, lines[-1], poly, p, side=+1) and lines[-1].c < cmax + 1:
         A = lines[-1]
@@ -336,7 +427,7 @@ def choose_lines(T, G, poly, p, v, log=print, progress=None):
             lo, hi = A.c + delta, A.c + 1.0
             Bl, ol, rl = test(lo)
             if Bl is None or not (ol >= p.omega and rl >= p.qstar):
-                flags.append(dict(rule="gap", line=len(lines), text=f"gap after line {len(lines)} at minimum spacing: overlap {ol:.2f}, density share {rl:.2f}"))
+                flags.append(dict(rule="gap", obj=A, text=f"next line is at minimum spacing, still overlap {ol:.2f}, density share {rl:.2f}"))
                 B, o, r = Bl, ol, rl
                 bound = "minimum spacing (flagged)"
             else:
@@ -352,10 +443,9 @@ def choose_lines(T, G, poly, p, v, log=print, progress=None):
                             bound = "density" if om >= p.omega else "overlap"
             if B is None:
                 break
-        gaps.append(dict(a=len(lines), b=len(lines) + 1, overlap=round(o, 3), density_share=round(r, 3), bound=bound))
         lines.append(B)
         log(f"Line {len(lines)}: gap {B.c - A.c:.2f}, overlap {o:.3f}, density share {r:.3f} ({bound})")
         if len(lines) > 80:
             flags.append(dict(rule="stop", text="stopped at 80 lines"))
             break
-    return lines, gaps, flags
+    return lines, flags

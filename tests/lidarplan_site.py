@@ -53,3 +53,29 @@ def hexagon(r=450.0, epsg=32636):
     xs, ys = transform(CRS.from_epsg(32636), CRS.from_epsg(epsg),
                        (CX + r * np.cos(a)).tolist(), (CY + r * np.sin(a)).tolist())
     return list(zip(xs, ys))
+
+
+def write_grid(path, f, half=900.0, res=10.0):
+    """A square UTM DTM around the centre with heights f(dx, dy)."""
+    n = int(2 * half / res)
+    d = (np.arange(n) + 0.5) * res - half
+    DX, DY = np.meshgrid(d, -d)
+    with rasterio.open(path, "w", driver="GTiff", height=n, width=n, count=1, dtype="float32", crs="EPSG:32636",
+                       transform=from_origin(CX - half, CY + half, res, res)) as ds:
+        ds.write(f(DX, DY).astype("float32"), 1)
+    return str(path)
+
+
+def two_slopes(x, y):
+    """Two steep slopes meeting in a ridge along the diagonal x = -y: the south-west side falls to
+    the south, the north-east side to the east."""
+    return 500 - 0.55 * np.maximum(x, -y)
+
+
+def gully(x, y):
+    """A slope falling to the south, cut by a deep straight gully down the middle."""
+    return 400 + 0.22 * y - 75 * np.exp(-(x / 55) ** 2)
+
+
+def box_around(hx, hy):
+    return [(CX - hx, CY - hy), (CX + hx, CY - hy), (CX + hx, CY + hy), (CX - hx, CY + hy)]

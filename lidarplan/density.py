@@ -6,8 +6,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 from shapely import contains_xy
 
-from .profile import solve_line, floor01
-from .lines import pair_overlap, facing_cosine
+from .profile import floor01
+from .lines import facing_cosine, pair_overlap, turn_rate
 from .progress import check
 
 
@@ -22,7 +22,9 @@ def cell_grid(poly, step):
 
 def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     """Density from line L at speed 1 m/s for each cell (fp cos i / (2 alpha R)), with a
-    line-of-sight check. Returns (cell indices, values), plus the index of the line sample
+    line-of-sight check. In a bend the scan lines fan out on the outer side and crowd on the
+    inner side, so the density there is divided by (1 + d / radius) or (1 - d / radius).
+    Returns (cell indices, values), plus the index of the line sample
     nearest each cell when with_sample is set."""
     check()
     tree = cKDTree(L.xy)
@@ -42,6 +44,9 @@ def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     fan = (dz > 0) & (np.arctan2(hd, np.maximum(dz, 1e-9)) <= p.alpha + 1e-6) & (R <= p.rmax)
     cosi = facing_cosine(T, vec, R, Q)
     val = p.fp * cosi / (2 * p.alpha * np.maximum(R, 1e-9))
+    t = np.gradient(L.xy, axis=0)[j]
+    left = (t[:, 0] * vec[:, 1] - t[:, 1] * vec[:, 0]) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-9)
+    val = val / np.maximum(1.0 - turn_rate(L.xy)[j] * left, 0.25)
     # occlusion: march the ray, ignore the last 8% next to the target
     ts = np.linspace(0.05, 0.92, n_occ)
     px = P3[:, None, 0] + vec[:, None, 0] * ts
@@ -54,8 +59,15 @@ def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     return idx[keep], val[keep]
 
 
+def contribution(T, L, cells, p):
+    """line_contrib with the sample index, remembered on the line until its profile changes."""
+    if L._contrib is None or L._contrib[0] is not cells:
+        L._contrib = (cells, line_contrib(T, L, cells, p, with_sample=True))
+    return L._contrib[1]
+
+
 def compute_density(T, lines, cells, speeds, p):
-    contrib = [line_contrib(T, L, cells, p) for L in lines]
+    contrib = [contribution(T, L, cells, p)[:2] for L in lines]
     rho = np.zeros(len(cells))
     for (ix, val), v in zip(contrib, speeds):
         rho[ix] += val / v
@@ -93,12 +105,12 @@ def reprofile_slowed(T, lines, new_v, p, log=print):
         old = L.prof
         chosen = None
         for slack in (0, 2, 4, 6):
-            pr = solve_line(L.g, p, new_v[k], floor=old["z"] - slack, refine=True, min_flat=50.0)
+            pr = L.solve(p, new_v[k], floor=old["z"] - slack, min_flat=50.0)
             if pr is not None and pr["links"] <= old["links"] + 2:
                 chosen, slack_used[k] = pr, (slack, old["z"])
                 break
         if chosen is None:
-            chosen = solve_line(L.g, p, new_v[k], floor=old["z"], refine=True)
+            chosen = L.solve(p, new_v[k], floor=old["z"])
             slack_used[k] = (0, old["z"])
         if chosen is not None:
             chosen["flags"] = old.get("flags", []) + chosen.get("flags", [])
@@ -109,11 +121,13 @@ def reprofile_slowed(T, lines, new_v, p, log=print):
 
 def restore_overlaps(T, lines, slack_used, p, log=print):
     for k in range(len(lines) - 1):
+        if lines[k].region != lines[k + 1].region or lines[k].valley or lines[k + 1].valley:
+            continue
         s, o, _ = pair_overlap(T, lines[k], lines[k + 1], p)
-        if np.nanmin(o) < p.omega:
+        if np.isfinite(o).any() and np.nanmin(o) < p.omega:
             for m in (k, k + 1):
                 if m in slack_used and slack_used[m][0] > 0:
-                    pr = solve_line(lines[m].g, p, lines[m].prof["v"], floor=slack_used[m][1], refine=True)
+                    pr = lines[m].solve(p, lines[m].prof["v"], floor=slack_used[m][1])
                     if pr is not None:
                         pr["flags"] = lines[m].prof.get("flags", [])
                         lines[m].prof = pr

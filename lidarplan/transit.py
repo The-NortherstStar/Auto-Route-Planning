@@ -102,9 +102,9 @@ def build_sorties(T, home_xy, path, split_res, p):
         total = t_takeoff + out["time"] + t_imu + m["time"] + back["time"] + t_land
         flags = []
         if total > budget:
-            flags.append(dict(rule="endurance", text=f"sortie {mi+1} needs {total/60:.1f} min, budget {budget/60:.1f} min"))
-        if out["extra_vertical_climb"] > 1:
-            flags.append(dict(rule="climb", text=f"sortie {mi+1}: extra {out['extra_vertical_climb']:.0f} m vertical climb at home to clear terrain"))
+            flags.append(dict(rule="endurance", text=f"scan {mi+1} needs {total/60:.1f} min with take-off, transit and landing; the battery allows {budget/60:.1f} min"))
+        if out["extra_vertical_climb"] > 5:
+            flags.append(dict(rule="climb", text=f"scan {mi+1}: extra {out['extra_vertical_climb']:.0f} m vertical climb at home to clear terrain"))
         sorties.append(dict(index=mi + 1, mission=m, segs=segs, out=out, back=back, imu_a=imu_a, imu_b=imu_b,
                             z0=z0, z1=z1, home=home_xy, z_home=gH, z_takeoff=z_to,
                             times=dict(takeoff=t_takeoff, transit_out=out["time"], imu=t_imu, scan=m["time"],

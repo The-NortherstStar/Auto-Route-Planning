@@ -145,7 +145,8 @@ def export_trajectory(
     Args:
         route:       Waypoint dicts from plan_route() — keys: x, y, z.
         output_path: Destination .txt file path.
-        speed_ms:    Drone cruising speed (m/s) used to compute timestamps.
+        speed_ms:    Drone cruising speed (m/s) used to compute timestamps, unless a
+                     waypoint has its own "speed" (to the next one).
         is_geo:      True when x=longitude and y=latitude in degrees.
 
     Returns:
@@ -182,7 +183,7 @@ def export_trajectory(
             nz_raw = metric_route[i + 1]["z"]
             nz = float(nz_raw) if not math.isnan(float(nz_raw)) else z
             dist = math.sqrt((nx - x) ** 2 + (ny - y) ** 2 + (nz - z) ** 2)
-            timestamp += dist / max(speed_ms, 1e-6)
+            timestamp += dist / max(float(wp.get("speed") or speed_ms), 1e-6)
 
     output_path = os.path.abspath(output_path)
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
@@ -307,7 +308,7 @@ def build_survey_xml(
         scene_xml_path:   Path to the terrain scene XML.
         output_xml_path:  Destination survey .xml path.
         scene_id:         Fragment id for the scene element in scene_xml_path.
-        speed_ms:         Platform speed (m/s).
+        speed_ms:         Platform speed (m/s), unless a waypoint has its own "speed".
         pulse_freq_hz:    LiDAR pulse repetition frequency.
         scan_freq_hz:     Scanner rotation frequency.
         scan_angle_deg:   Half-FOV from nadir.
@@ -361,7 +362,7 @@ def build_survey_xml(
             leg, "platformSettings",
             x=f"{x:.4f}", y=f"{y:.4f}", z=f"{z:.4f}",
             onGround="false",
-            movePerSec_m=str(speed_ms),
+            movePerSec_m=str(wp.get("speed") or speed_ms),     # speed to the next leg
         )
         ET.SubElement(leg, "scannerSettings",
                       active=("true" if on_pass else "false"), **_scan_base)

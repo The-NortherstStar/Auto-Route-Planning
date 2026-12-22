@@ -257,10 +257,11 @@ def best_profile(g, v, p, floor=None, ceil=None, refine=True, min_flat=0.0):
     return base
 
 
-def solve_line(g, p, v_design, floor=None, refine=True, min_flat=0.0):
-    """Profile one line in its flight direction with the steep-terrain table R1–R4."""
+def solve_line(g, p, v_design, floor=None, refine=True, min_flat=0.0, ceil=None):
+    """Profile one line in its flight direction with the steep-terrain table R1–R4. floor and
+    ceil are altitudes per sample; ceil replaces the usual ceiling (g + hhi, pits closed)."""
     L = g + p.hlo if floor is None else np.maximum(g + p.hlo, floor)
-    Uc = close_ceiling(g + p.hhi, p)
+    Uc = close_ceiling(g + p.hhi, p) if ceil is None else np.maximum(ceil, L + 0.2)
     gu_req, gd_req = required_gradients(L, Uc, p.du)
     v = v_design
     q = max(gu_req / (p.wup / v), gd_req / (p.wdn / v))

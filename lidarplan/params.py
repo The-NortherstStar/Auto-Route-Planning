@@ -44,6 +44,12 @@ class Params:
     endurance_min: float = 30.0
     reserve: float = 0.30
     imu_run: float = 30.0        # straight IMU run before and after each scan window [m]
+    # terrain split and side valleys (off = one family of lines, as in Paper C)
+    regions: float = 0.0         # 1 = split the polygon where the terrain turns
+    region_cost: float = 1.0     # cost of a border between regions; higher = fewer regions
+    corridors: float = 0.0       # 1 = own line along side valleys that the lines cross
+    cor_depth: float = 30.0      # a side valley is at least this deep [m]
+    cor_angle: float = 40.0      # and crosses the lines at least at this angle [deg]
 
     @property
     def alpha(self):
@@ -66,6 +72,20 @@ class Params:
         return cls(**{k: float(v) for k, v in (d or {}).items() if k in names and v is not None and v != ""})
 
 
+def problems(p):
+    """Settings that cannot work together, as short sentences (empty = fine)."""
+    out = []
+    if p.hlo >= p.hhi:
+        out.append("The AGL floor must be below the AGL ceiling.")
+    if p.vmin > p.vmax:
+        out.append("The minimum speed must not be above the maximum speed.")
+    if p.lhard + p.dc >= p.K * p.vmin:
+        out.append("The scan time is too short for the shortest strip plus the cut overlap.")
+    if p.runout < 0 or p.du <= 0 or p.grid <= 0 or p.dens_cell <= 0:
+        out.append("Steps and grid sizes must be positive.")
+    return out
+
+
 LABELS = {
     "fp": "Pulse rate [Hz]", "fov_deg": "Full scan angle [deg]", "rmax": "Max range [m]",
     "rho": "Density target [pts/m²]", "hlo": "AGL floor [m]", "hhi": "AGL ceiling [m]",
@@ -78,4 +98,7 @@ LABELS = {
     "dens_cell": "Density cell [m]", "transit_speed": "Transit speed [m/s]", "transit_clear": "Transit clearance [m]",
     "takeoff_climb": "Vertical take-off [m]", "endurance_min": "Endurance [min]", "reserve": "Reserve (0–1)",
     "imu_run": "IMU straight run [m]",
+    "regions": "Split into terrain regions", "region_cost": "Region border cost",
+    "corridors": "Fly along side valleys", "cor_depth": "Side valley depth [m]",
+    "cor_angle": "Side valley crossing angle [deg]",
 }

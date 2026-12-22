@@ -13,8 +13,9 @@ class Cancelled(Exception):
 
 @contextmanager
 def cancel_scope(is_cancelled):
+    """Inside, check() raises once is_cancelled() is true. None keeps the scope around it."""
     before = getattr(_local, "fn", None)
-    _local.fn = is_cancelled
+    _local.fn = is_cancelled or before
     try:
         yield
     finally:
