@@ -178,6 +178,17 @@ def test_every_setting_can_be_edited_and_reset(win):
     assert s.params() == Params()
 
 
+def test_scrolling_over_a_setting_does_not_change_it(win):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QWheelEvent
+    w = win.settings_panel.fields['rho']
+    win.setFocus(); w.clearFocus()
+    c = QPointF(w.rect().center())
+    e = QWheelEvent(c, w.mapToGlobal(c), QPoint(0, 0), QPoint(0, 120), Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+    _app.sendEvent(w, e)
+    assert w.value() == 250
+
+
 def test_planning_uses_the_settings_and_they_are_remembered(win):
     s = win.settings_panel
     for n, v in dict(rho=120, hlo=60, hhi=90, wup=3.0, K=600).items():

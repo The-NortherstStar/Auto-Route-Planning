@@ -1,5 +1,5 @@
 """Settings of the Paper C planner: every field of lidarplan's Params, with its default."""
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QToolButton,
     QVBoxLayout, QWidget,
@@ -74,6 +74,21 @@ def _fmt(v, decimals):
     return f'{v:,.{decimals}f}'
 
 
+class _Spin(QDoubleSpinBox):
+    """Ignores the mouse wheel until it is clicked, so that scrolling the sidebar over it does not
+    change the setting."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
 class SettingsPanel(QWidget):
     """All planner settings in collapsible sections. Every row has a button that shows the
     default and puts it back; it is off while the value is the default."""
@@ -114,7 +129,7 @@ class SettingsPanel(QWidget):
             w.toggled.connect(self._refresh)
             shown = 'on' if default else 'off'
         else:
-            w = QDoubleSpinBox()
+            w = _Spin()
             w.setDecimals(decimals)
             w.setRange(lo, hi)
             w.setSingleStep(step)
