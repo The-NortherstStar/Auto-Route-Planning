@@ -21,12 +21,37 @@ def cell_grid(poly, step):
     return X, Y, inside
 
 
+def beam(T, L, Q, j, p, n_occ=12):
+    """How line L sees the ground points Q (n, 3) from its samples j (one per point): arrays R
+    (range), angle (off the vertical), cosi (cosine of incidence), spread (how far a bend pulls
+    the scan lines apart), the tests facing, in_fan, in_range and clear (line of sight), and
+    val, the density at 1 m/s (fp cos i / (2 alpha R spread)) before the tests."""
+    P3 = np.column_stack([L.xy[j], L.z[j]])
+    vec = Q - P3
+    R = np.linalg.norm(vec, axis=1)
+    hd = np.hypot(vec[:, 0], vec[:, 1])
+    dz = -vec[:, 2]
+    angle = np.arctan2(hd, np.maximum(dz, 1e-9))
+    cosi = facing_cosine(T, vec, R, Q)
+    # In a bend the scan lines fan out on the outer side and crowd on the inner side
+    t = np.gradient(L.xy, axis=0)[j]
+    left = (t[:, 0] * vec[:, 1] - t[:, 1] * vec[:, 0]) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-9)
+    spread = np.maximum(1.0 - turn_rate(L.xy)[j] * left, 0.25)
+    # occlusion: march the ray, ignore the last 8% next to the target
+    ts = np.linspace(0.05, 0.92, n_occ)
+    px = P3[:, None, 0] + vec[:, None, 0] * ts
+    py = P3[:, None, 1] + vec[:, None, 1] * ts
+    pz = P3[:, None, 2] + vec[:, None, 2] * ts
+    return dict(R=R, angle=angle, cosi=cosi, spread=spread, facing=cosi > 0,
+                in_fan=(dz > 0) & (angle <= p.alpha + 1e-6), in_range=R <= p.rmax,
+                clear=~(T.h(px, py) > pz + 0.5).any(axis=1),
+                val=p.fp * cosi / (2 * p.alpha * np.maximum(R, 1e-9)) / spread)
+
+
 def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
-    """Density from line L at speed 1 m/s for each cell (fp cos i / (2 alpha R)), with a
-    line-of-sight check. In a bend the scan lines fan out on the outer side and crowd on the
-    inner side, so the density there is divided by (1 + d / radius) or (1 - d / radius).
-    Returns (cell indices, values), plus the index of the line sample
-    nearest each cell when with_sample is set."""
+    """Density from line L at speed 1 m/s for each cell it sees (see beam), with a line-of-sight
+    check. Returns (cell indices, values), plus the index of the line sample nearest each cell
+    when with_sample is set."""
     check()
     tree = cKDTree(L.xy)
     reach = p.rmax * math.sin(p.alpha) + 5
@@ -36,28 +61,11 @@ def line_contrib(T, L, cells, p, n_occ=12, with_sample=False):
     if not len(idx):
         return (idx, np.zeros(0), idx) if with_sample else (idx, np.zeros(0))
     j = j[idx]
-    P3 = np.column_stack([L.xy[j], L.z[j]])
-    Q = cells[idx]
-    vec = Q - P3
-    R = np.linalg.norm(vec, axis=1)
-    hd = np.hypot(vec[:, 0], vec[:, 1])
-    dz = -vec[:, 2]
-    fan = (dz > 0) & (np.arctan2(hd, np.maximum(dz, 1e-9)) <= p.alpha + 1e-6) & (R <= p.rmax)
-    cosi = facing_cosine(T, vec, R, Q)
-    val = p.fp * cosi / (2 * p.alpha * np.maximum(R, 1e-9))
-    t = np.gradient(L.xy, axis=0)[j]
-    left = (t[:, 0] * vec[:, 1] - t[:, 1] * vec[:, 0]) / np.maximum(np.hypot(t[:, 0], t[:, 1]), 1e-9)
-    val = val / np.maximum(1.0 - turn_rate(L.xy)[j] * left, 0.25)
-    # occlusion: march the ray, ignore the last 8% next to the target
-    ts = np.linspace(0.05, 0.92, n_occ)
-    px = P3[:, None, 0] + vec[:, None, 0] * ts
-    py = P3[:, None, 1] + vec[:, None, 1] * ts
-    pz = P3[:, None, 2] + vec[:, None, 2] * ts
-    vis = ~(T.h(px, py) > pz + 0.5).any(axis=1)
-    keep = fan & vis
+    b = beam(T, L, cells[idx], j, p, n_occ)
+    keep = b["in_fan"] & b["in_range"] & b["clear"]
     if with_sample:
-        return idx[keep], val[keep], j[keep]
-    return idx[keep], val[keep]
+        return idx[keep], b["val"][keep], j[keep]
+    return idx[keep], b["val"][keep]
 
 
 def contribution(T, L, cells, p):
