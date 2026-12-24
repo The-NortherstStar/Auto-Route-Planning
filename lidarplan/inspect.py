@@ -70,13 +70,15 @@ def _reason(e, seen, lost, p):
         return f"No line sees it: {top}" + (" for all of them." if len(set(why)) == 1 and len(why) > 1 else ".")
     best = seen[0]
     if math.cos(math.radians(best["incidence"])) < STEEP:
-        text = f"The beam strikes the ground at a slant: {best['incidence']:.0f}° off square, on a {e['slope']:.0f}° slope."
+        slant = f"{best['incidence']:.0f}° off square, on a {e['slope']:.0f}° slope."
+        text = (f"Only line {best['line'] + 1} sees it, and at a slant: {slant}" if len(seen) == 1 else
+                f"The beams strike the ground at a slant: {slant}")
     elif any(q["why"] == "hidden behind terrain" for q in lost):
         text = f"Terrain hides it from line {next(q['line'] for q in lost if q['why'] == 'hidden behind terrain') + 1}."
     elif best["range"] > 1.5 * p.h0:
         text = f"The nearest line is {best['range']:.0f} m away."
     elif len(seen) == 1:
-        text = "Only one line sees it."
+        text = f"Only line {best['line'] + 1} sees it."
     else:
         text = "The lines that see it fly too fast for it."
     need = best["density"] * best["speed"] / max(e["target"] - e["density"] + best["density"], 1e-9)

@@ -232,8 +232,9 @@ def verdicts(res):
     gaps = [f['text'] for f in P.flags if f.get('rule') == 'terrain']
     safe = 'bad' if low < p.hlo - 1 else 'warn' if gaps else 'good'
     out = [('Is it safe?', safe, f'{low:.0f}–{high:.0f} m above ground',
-            f'never below {p.hlo:.0f} m · ' + ('some ground is not in the DTM' if gaps else 'the DTM covers every line')
-            if safe != 'bad' else f'goes below the {p.hlo:.0f} m floor')]
+            (f'goes below the {p.hlo:.0f} m floor' if safe == 'bad' else f'never below {p.hlo:.0f} m · '
+             + ('some ground is not in the DTM' if gaps else 'the DTM covers every line'))
+            + ' · trees, buildings and power lines are not in a DTM: check them yourself')]
     share, over = P.density['share'], _overlap_low(P)
     good = share >= p.qstar and (over is None or over >= p.omega - 0.005)
     more = [] if over is None else [f'lowest side overlap {100 * over:.0f}%']

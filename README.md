@@ -9,11 +9,12 @@ machine — no web server, no browser, no internet.
 
 ## Features
 
-- Native offline map canvas: DTM shaded-relief with pan/zoom; set the survey AOI by drawing on the terrain or entering coordinates
-- Terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
+- Native offline map canvas: DTM shaded-relief with pan/zoom; travel over a DTM of any size, sharpened where you look; set the survey polygon by drawing or entering coordinates
+- Constant-altitude planner (Tools menu): terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
 - Analytical point-density estimate with optional CHM vegetation thinning (the CHM is validated against the DTM before use)
 - Scan frequency derived for a square (isotropic) point pattern from the flight geometry (AGL, speed, pulse rate, FOV), clamped to the mirror's 50–400 lines/s
-- **Paper C plan** mode: curved contour lines with calm altitudes (few, gentle changes of vertical speed), kept inside the first MTA zone, split into scans (one scan = one flight); every setting editable, figures and charts per scan and line, line editing, 3-D view, flight files (see [Paper C planner](#paper-c-planner))
+- Map review: drag the polygon's corners, step through lines, hover a ground cell to see which lines give it its density and why it is thin, play the flights, compare plan versions side by side
+- Terrain-following plans ("Paper C"): curved contour lines with calm altitudes (few, gentle changes of vertical speed), kept inside the first MTA zone, split into scans (one scan = one flight); every setting editable, figures and charts per scan and line, line editing, 3-D view, flight files (see [Paper C planner](#paper-c-planner))
 - HELIOS++ LiDAR simulation to validate density (runs off the UI thread)
 - Under-density overlay colour-coded by failure cause — beyond scanner range (red), occlusion shadow (purple), thin/under-target (orange), not covered (grey) — with a "why cells fail" legend; HELIOS voids in red
 - Export waypoints as GeoJSON or CSV; save HELIOS trajectory / survey XML
@@ -36,12 +37,13 @@ python desktop.py
 > For a full step-by-step walkthrough (parameters, reading results, HELIOS
 > validation, exports, troubleshooting) see **[USER_GUIDE.md](USER_GUIDE.md)**.
 
-1. **Open DTM** (toolbar / File menu) — optionally **Open CHM** for vegetation (checked for CRS/extent compatibility with the DTM first). **Clear** removes either.
-2. Set the AOI: **Draw AOI** on the map (click vertices → **Finish** / double-click), or **Enter coordinates…** to type the vertices.
-3. Set flight/scanner parameters — scan frequency is derived for a square point pattern from AGL, speed, pulse rate and FOV, and shown locked.
-4. **Compute Route** — the route and under-density estimate render on the map; stats appear in the Results panel.
-5. **Validate (HELIOS++)…** — runs the simulation against the bundled (or pre-installed, auto-detected) HELIOS++ binary.
-6. **Export** the route as GeoJSON / CSV.
+1. **Open DTM**, then draw the survey polygon with the **Polygon** tool, or type or load it. Its corners can be changed at any time.
+2. Set the density target, height and drone settings in *Setup*, and click **Plan**.
+3. Review it in *Result*: safety, data quality, time, each scan and line, and the density of any ground cell under the cursor.
+4. Change settings or lines, plan again, and **Compare** the versions.
+5. Set a home point and export the flight files.
+
+The earlier constant-altitude planner is under *Tools*.
 
 HELIOS++ is bundled into the packaged app (see Packaging). For development,
 `src/helios_setup.py` can download and install it on an internet-connected machine.

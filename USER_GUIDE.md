@@ -1,7 +1,7 @@
 # User Guide — LiDAR Drone Route Planner
 
-A step-by-step walkthrough for planning a survey, reading the results, validating
-with HELIOS++, and exporting waypoints. The app runs fully offline.
+A step-by-step walkthrough for planning a survey, reviewing the plan, and
+exporting it. The app runs fully offline.
 
 ---
 
@@ -10,97 +10,44 @@ with HELIOS++, and exporting waypoints. The app runs fully offline.
 - **Packaged build:** double-click `LidarRoutePlanner.exe` in the bundle folder.
 - **From source:** `python desktop.py`
 
-The window has three parts: the **parameters sidebar** (left), the **map** (centre),
-and the **Results** panel (right).
+The window has a **map** with its tools on the left, and a panel on the right with two tabs:
+**Setup** (terrain, polygon, settings) and **Result** (the plan). The bar on top switches between
+the map, the 3-D view and a side-by-side comparison, lists the plans made so far, and holds the
+**Plan** button. Under the map, **Flight order** shows the flights one after another.
 
 ---
 
 ## 2. Load terrain
 
-1. **Open DTM…** (sidebar *Data* box or the File menu) and pick a GeoTIFF DTM.
-   The terrain renders as shaded relief on the map. Pan by dragging, zoom with the
-   wheel, and use **⤢ Fit** on the map toolbar to recentre.
-2. *(Optional)* **Open CHM…** to load a canopy-height/vegetation raster. It is
-   checked for CRS and extent compatibility with the DTM first; an incompatible
-   CHM is rejected with a reason and not applied. Toggle its overlay with the
-   **CHM** button on the map toolbar.
-3. **Clear** (next to each) removes the DTM or CHM. Clearing the DTM also clears
-   the CHM, the AOI, and any results.
+**Open DTM…** (*Setup*, or the File menu) and pick a GeoTIFF DTM. **Clear** removes it, with the
+polygon and any results.
 
-Hovering the map shows the cursor's `lat, lon` and terrain elevation in the
-toolbar.
+- **Move** by dragging, in every tool, also while drawing. **Zoom** with the wheel. The picture
+  sharpens where you stop, on a DTM of any size.
+- **All** shows the whole DTM, **Area** zooms to the polygon.
+- The corner of the map shows the coordinates and ground height under the cursor.
 
 ---
 
-## 3. Set the Area of Interest (AOI)
+## 3. Set the survey polygon
 
-Two ways — both produce the same survey polygon:
+- **Draw:** the **Polygon** tool. Click the corners; double-click or Enter finishes, Backspace takes
+  the last one back, Esc cancels.
+- **Change:** the same tool, once there is a polygon. Drag a corner to move it, click or drag an
+  edge to add one, right-click a corner to remove it. Ctrl+Z undoes. **New** draws another polygon;
+  the current one stays until the new one is finished.
+- **Type or load:** *Enter coordinates…* in *Setup*, or *Load polygons* in the File menu.
 
-- **Draw AOI** (map toolbar): click each vertex on the terrain, then **Finish**
-  (or double-click the last point). **Clear AOI** discards it.
-- **Enter coordinates…** (sidebar *AOI* box): type one vertex per line as
-  `lat, lon` (matching the map readout). At least 3 vertices; the polygon closes
-  automatically.
-
-> **Tip:** draw the AOI slightly larger than the region you actually need. Passes
-> stop at the AOI boundary, so over-drawing guarantees full density right up to
-> your real edge.
-
----
-
-## 4. Set parameters
-
-**Flight**
-
-| Parameter | Meaning |
-|-----------|---------|
-| **Altitude AGL** | Height above the *highest* terrain along each pass. Higher → wider swath, fewer passes, lower density. Held constant per pass (required for clean strip registration). |
-| **Overlap** | Sidelap between neighbouring passes' swaths. More overlap → safer coverage and higher density, but more passes. |
-| **Terrain-adaptive spacing** | On: passes follow the terrain contours and tighten over ridges to hold coverage. Off: plain fixed-spacing east–west lawnmower. |
-| **Along-track step** | Distance between waypoints along a pass (output resolution only — terrain is always sampled finely for clearance safety). |
-
-**Scanner & density**
-
-| Parameter | Meaning |
-|-----------|---------|
-| **Min points / m²** | Target ground density. Cells below this are flagged under-dense. |
-| **Drone speed** | Faster flight → fewer points per area (thinner coverage). |
-| **Pulse freq** | Laser pulse rate; higher → denser. Limited to the scanner's supported rates. |
-| **Scan freq** | Derived automatically from the pulse rate and shown locked (not editable). |
-| **Canopy ground-return frac** | With a CHM loaded, the fraction of pulses that reach the ground through vegetation (default 0.4). |
-| **FOV** | Fixed at 100° (±50°) for the RIEGL VUX-120-23. |
+A finished plan stays on the map when the polygon or a setting changes. **Result** then says it is
+out of date, with a button to plan again and one to go back to the polygon and settings it was made
+from.
 
 ---
 
-## 5. Compute the route
+## 4. Plan
 
-Click **Compute Route**. A busy indicator shows in the status bar; when it
-finishes the map and Results panel update.
-
-**On the map:**
-- The flight path is drawn as a line **coloured by altitude** (per-pass), with a
-  **green** start marker and a **red** end marker.
-- **Orange** dots mark cells the analytical estimate predicts will be under the
-  target density.
-
-**In the Results panel:**
-- **Polygon** area.
-- **Route** — waypoint count, total path length, altitude range.
-- **Density estimate** — coverage %, median and minimum predicted density.
-
-Changing the AOI, DTM, or CHM clears stale results so what you see always matches
-the current inputs.
-
-> Under-dense / void cells are often **occlusion shadows** — gully floors or lee
-> slopes hidden from the flight direction — not a planning mistake. The analytical
-> estimate is fast and meant for iterating; confirm with HELIOS++ before trusting
-> a marginal result.
-
-### Paper C plan
-
-Set **Planning mode** to **Paper C plan**, then click **Plan with Paper C**. Planning takes from
-under a minute to several minutes, depending on the area. The map can be panned and zoomed
-meanwhile, and **Cancel** stops it and keeps what was there before.
+Choose the settings in *Setup*, then click **Plan**. It takes from under a minute to several minutes, depending on the
+area. You can move around the map meanwhile; **Cancel** keeps what was there before.
 
 - Lines follow the terrain's contours and may curve, each at one steady speed.
 - **Lift.** A steady climb does not disturb the IMU; changing the vertical speed does. So a line
@@ -112,13 +59,13 @@ meanwhile, and **Cancel** stops it and keeps what was there before.
 - **MTA zones.** A pulse that returns after the next one is sent has an ambiguous range. The lift
   keeps the scan fan inside the first zone (250 m at 600 kHz, less a 5 % margin) as far as the
   terrain allows. On slopes that fall away, the outermost beams may pass it at any height;
-  **Results** shows the share of such pulses, and they do not count towards the density. A lower
+  **Result** shows the share of such pulses, and they do not count towards the density. A lower
   pulse rate or a smaller scan angle reduces them.
 - The polygon is split into **scans**; one scan is one flight. Each has its own colour, with its
   number where it starts. Turns are thin dashed lines. Where a line is cut between two scans, the
   second one repeats the last part of it.
 
-**Settings.** Every planner setting is in the sidebar, in sections. The button beside a setting
+**Settings.** Every planner setting is in *Setup*, in sections. The button beside a setting
 shows its default and puts it back; a changed setting is bold. Point at a setting to read what it
 does. Settings are remembered. Two are off by default:
 
@@ -128,21 +75,37 @@ does. Settings are remembered. Two are off by default:
 - *Fly along side valleys* adds a line along the floor of a deep valley that the other lines cross,
   and lets those lines stay high over it.
 
-**Looking at the plan.** In **Results**, select a scan or a line to see its own density, side
-overlap, altitude, height above ground, speed and time. The map colours the ground by the density
-of that part alone (orange to red: below the target; blue: at or above it), and a chart under the
-map shows its altitude profile, height above ground, vertical speed and side overlap. With *Whole plan* selected,
-the map marks only the ground that stays below the target. **Check** lists what needs a look.
-**3-D view** (Ctrl+3) shows terrain and flight; choose one scan and move the slider to fly along it.
+---
 
-**Changing lines.** Turn on **Edit Route**, then drag a line to bend it, or drag its end to shorten
-or lengthen it. **Add Pass** adds a line, **Delete** removes the selected one. A selected line's
-speed and height are set in **Results**. After every change the altitudes, turns, density and scans
+## 5. Review the plan
+
+**Result** answers three questions first: *Is it safe?*, *Is the data good?*, *How long?* Under them
+is what to check; **show ›** takes the map there. *Safe* means height above the DTM's bare ground:
+trees, buildings and power lines are not in it, so check those yourself.
+
+- **Lines.** Click a line on the map, choose it in the list, or step through them in flight order
+  with **Previous line** and **Next line** (Ctrl+Left, Ctrl+Right). The panel shows its density, side
+  overlap, height above ground, speed and time; the ground is coloured by that line alone; a chart
+  under the map shows its altitude, vertical speed and overlap. ⚠ marks a line with something to check.
+- **Ground cells.** The box on the map chooses the colours: only the ground below the target, the
+  density everywhere, or none. Point at a cell to see its density, how much each line gives it, from
+  how far and at what slant, and why it is thin. Dotted rays lead to the lines that see it. Click to
+  keep the cell in the panel, double-click to zoom to it. Zoomed in, every cell shows its density.
+  A cell is a square of ground (5 m; *Density cell* under *Fine tuning*), not a volume.
+- **Flight order.** Click a flight to select it, **Play** to watch the drone fly the plan, on the map
+  or in 3-D. Transits between home and the scans are not played.
+- **Plan versions.** Every plan of a polygon is kept until another DTM or polygon file is opened (the
+  last eight). Choose one in the top bar to go back to it. **Compare** puts two side by side: the
+  maps move together, and a table shows what differs.
+
+**Changing lines.** With the **Lines** tool, drag a line to bend it, or drag its end to shorten
+or lengthen it. **Add** adds a line, **Delete** removes the selected one. A selected line's
+speed and height are set in **Result**. After every change the altitudes, turns, density and scans
 are worked out again. Ctrl+Z and Ctrl+Y undo and redo.
 
 **Files.**
 
-- *Flight files* (needs a **home point**, set in the sidebar): one QGroundControl `.plan` and one
+- *Flight files* (needs a **home point**: the **Home** tool): one QGroundControl `.plan` and one
   JSON per scan, and a KML for Google Earth. **Open every `.plan` in QGroundControl and check it
   before flying**: altitudes are in the DTM's height system, and the files have not been tested on
   an autopilot.
@@ -151,32 +114,13 @@ are worked out again. Ctrl+Z and Ctrl+Y undo and redo.
 
 ---
 
-## 6. Validate with HELIOS++ (optional)
+## 6. The constant-altitude planner
 
-For a physically simulated check rather than the analytical estimate:
-
-1. Click **Validate (HELIOS++)…**.
-2. The binary path is auto-detected (bundled with the app, or a pre-installed
-   copy). Use **Browse…** if needed.
-3. Set **Mesh vertex spacing** (coarser = faster build, less memory).
-4. **Run Validation** — progress streams in the log. **Stop** cancels.
-5. When done, cells below target are painted **red** on the map, and the dialog
-   shows coverage / median / void stats.
-6. Optionally **Save trajectory…** or **Save survey XML…**.
-
-The simulation runs off the UI thread, so the app stays responsive.
-
----
-
-## 7. Export
-
-From the sidebar *Export* box (enabled once a route exists):
-
-- **GeoJSON** — one point feature per waypoint, with altitude, target AGL, and
-  pass id.
-- **CSV** — `index, x, y, z, target_agl_m, pass_id`.
-
-Both contain the flight waypoints in the DTM's coordinate reference system.
+The earlier planner is under **Tools ▸ Constant-altitude planner**: straight passes, each at one
+altitude. Loading routes from a file (File menu) switches to it. *Setup* then shows its settings:
+altitude above ground, overlap, minimum points per m², speed and pulse rate. **Compute Route** draws
+the passes coloured by altitude, and dots where the estimate stays below the target. Its GeoJSON has
+one point per waypoint; its CSV has `index, x, y, z, target_agl_m, pass_id`.
 
 ---
 
@@ -184,8 +128,7 @@ Both contain the flight waypoints in the DTM's coordinate reference system.
 
 | Symptom | Likely cause / fix |
 |---------|--------------------|
-| **Compute Route** is disabled | No AOI set yet — draw one or enter coordinates. |
-| "Open a DTM first" | Load a DTM before a CHM or an AOI. |
-| CHM rejected | CRS mismatch or it covers a different area than the DTM. |
-| Lots of orange/red cells in valleys | Occlusion shadows — irreducible from one flight direction; not a parameter error. |
-| HELIOS won't run | Confirm the binary path; in a packaged build it should auto-fill to the bundled `helios\` copy. |
+| **Plan** is greyed out | No polygon yet: draw one or enter coordinates. |
+| "Open a DTM first" | Load a DTM before a polygon or a route. |
+| Thin cells in valleys | Often ground hidden from the lines: point at a cell to see which line misses it and why. |
+| **Compare** is greyed out | It needs two plans of the same polygon. |

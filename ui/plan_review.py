@@ -163,6 +163,8 @@ class _Strip(QWidget):
             p.drawRoundedRect(r, 4, 4)
             p.setPen(QColor('#ffffff'))
             room = int(r.width()) - 10
+            if fm.horizontalAdvance(title) > room:         # '3 · 2–3' instead of '3 · lines 2–3'
+                title = title.replace('lines ', '').replace('line ', '')
             if room > 8:
                 for k, line in enumerate((title, text)):
                     p.drawText(QRectF(r.x() + 6, 3 + 17 * k, room, 17), Qt.AlignLeft | Qt.AlignVCenter,
