@@ -168,25 +168,27 @@ class DTM:
         display."""
         if self._ov is not None:
             return self._ov
+        t, stride, (oh, ow) = self.overview_grid(max_px)
+        if stride <= 1:
+            arr = self.array if self.array is not None else self.src.read(1)
+        elif self.array is not None:
+            arr = self.array[::stride, ::stride]       # in RAM already: instant, no disk read
+        else:
+            arr = self.src.read(1, out_shape=(oh, ow), resampling=Resampling.average)
+        self._ov = (arr, t, stride)
+        return self._ov
+
+    def overview_grid(self, max_px=_DISP_CELLS):
+        """(transform, stride, (rows, columns)) of the overview, without reading it."""
         stride = max(1, int(math.ceil(math.sqrt(
             (self.width * self.height) / float(max_px)))))
         if stride <= 1:
-            arr = self.array if self.array is not None else self.src.read(1)
-            self._ov = (arr, self.transform, 1)
-            return self._ov
+            return self.transform, 1, (self.height, self.width)
         if self.array is not None:
-            # In RAM already — decimate the array (instant, no disk read).
-            arr = self.array[::stride, ::stride]
-            self._ov = (arr, self.transform * Affine.scale(stride), stride)
-            return self._ov
-        # Large raster: the one whole-extent disk read. Slow enough on a giga-pixel file
-        # that the map runs it on a worker thread (see CanvasMap._OverviewWorker).
-        ow = max(1, self.width // stride)
-        oh = max(1, self.height // stride)
-        arr = self.src.read(1, out_shape=(oh, ow), resampling=Resampling.average)
-        t = self.transform * Affine.scale(self.width / ow, self.height / oh)
-        self._ov = (arr, t, stride)
-        return self._ov
+            return (self.transform * Affine.scale(stride), stride,
+                    (-(-self.height // stride), -(-self.width // stride)))
+        oh, ow = max(1, self.height // stride), max(1, self.width // stride)
+        return self.transform * Affine.scale(self.width / ow, self.height / oh), stride, (oh, ow)
 
     def read_window(self, bounds, margin_m=0.0):
         """A DTM view holding the NATIVE-resolution array over `bounds`

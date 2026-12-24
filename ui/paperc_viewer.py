@@ -41,7 +41,7 @@ def metrics_rows(m, target):
         ('Altitude', f'{a0:.0f}–{a1:.0f} m'),
         ('Above ground', f'{g0:.0f}–{g1:.0f} m (mean {gm:.0f})'),
         ('Vertical speed', f"{m['vz'][0]:+.1f} to {m['vz'][1]:+.1f} m/s"),
-        ('… changed', 'never' if not m['changes'] else f"{m['changes']} times, at most {m['az_max']:.2f} m/s²"),
+        ('… changed', 'never' if not m['changes'] else f"{m['changes']}×, at most {m['az_max']:.2f} m/s²"),
         ('Speed', f'{lo:.1f} m/s' if hi - lo < 0.05 else f'{lo:.1f}–{hi:.1f} m/s'),
         ('Time', _min(m['time'])),
         ('Length', f"{m['length']:,.0f} m"),
@@ -74,6 +74,13 @@ class PlanTree(QWidget):
         self.tree.setMinimumHeight(210)
         self.tree.currentItemChanged.connect(lambda cur, _old: self._show(part_key(cur)))
         v.addWidget(self.tree)
+        row = QHBoxLayout()
+        self.btn_prev, self.btn_next = QPushButton('◂ Previous line'), QPushButton('Next line ▸')
+        for b, d, keys in ((self.btn_prev, -1, 'Ctrl+Left'), (self.btn_next, 1, 'Ctrl+Right')):
+            b.setToolTip(f'In the order they are flown ({keys})')
+            b.clicked.connect(lambda _=False, d=d: self.step(d))
+            row.addWidget(b)
+        v.addLayout(row)
         self.lbl = QLabel()
         self.lbl.setTextFormat(Qt.RichText)
         self.lbl.setWordWrap(True)
@@ -105,7 +112,7 @@ class PlanTree(QWidget):
         self.btn_delete = QPushButton('Delete line')
         self.btn_delete.clicked.connect(lambda: self.deleteLine.emit(self.line_index()))
         f.addRow(self.btn_delete)
-        hint = QLabel('On the map: Edit Route, then drag a line to bend it or its ends to '
+        hint = QLabel('On the map: the Lines tool, then drag a line to bend it or its ends to '
                       'shorten or lengthen it.')
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#8b96a3;font-weight:400;')
@@ -123,7 +130,8 @@ class PlanTree(QWidget):
         again = None
         if res is not None:
             P = res.plan
-            top = QTreeWidgetItem(['Whole plan', _min(P.path[-1]['t1']), ''])
+            marked = {f['line'] - 1 for f in P.flags if f.get('line')}
+            top = QTreeWidgetItem(['Whole plan', _min(sum(s['time'] for s in P.scans)), ''])
             top.setData(0, Qt.UserRole, WHOLE)
             self.tree.addTopLevelItem(top)
             again = top
@@ -139,7 +147,8 @@ class PlanTree(QWidget):
                     L = P.flown[q['line']]
                     agl = q['z'] - L.g[q['i0']:q['i1'] + 1]
                     part = q['i0'] > 0 or q['i1'] < len(L.s) - 1
-                    name = f"Line {q['line'] + 1}" + (' · valley' if L.valley else '') + (' · part' if part else '')
+                    name = f"Line {q['line'] + 1}" + (' · valley' if L.valley else '') + (' · part' if part else '') \
+                        + (' ⚠' if q['line'] in marked else '')
                     child = QTreeWidgetItem([name, _min((q['s1'] - q['s0']) / q['v']),
                                              f'{agl.min():.0f}–{agl.max():.0f} m'])
                     child.setData(0, Qt.UserRole, ('line', i, j))
@@ -169,6 +178,19 @@ class PlanTree(QWidget):
                 if q['kind'] == 'line' and q['line'] == k:
                     self.select(('line', i, j))
                     return
+
+    def step(self, by):
+        """Select the next (1) or previous (-1) line in flight order, round and round."""
+        if self.res is None:
+            return
+        keys = [('line', i, j) for i, s in enumerate(self.res.plan.scans)
+                for j, q in enumerate(s['pieces']) if q['kind'] == 'line']
+        now = self.key()
+        if now in keys:
+            self.select(keys[(keys.index(now) + by) % len(keys)])
+        else:                                    # from a scan: its first line, or the one before it
+            after = next((n for n, k in enumerate(keys) if now != WHOLE and k[1] >= now[1]), 0)
+            self.select(keys[after if by > 0 else after - 1])
 
     def line_index(self):
         """Index of the selected line, or None."""

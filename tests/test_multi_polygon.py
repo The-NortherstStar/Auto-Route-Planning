@@ -65,7 +65,7 @@ def _ids(route):
 
 def test_switching_keeps_each_polygons_work():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _dtm(tmp))
         with mock.patch('ui.main_window.QMessageBox.warning') as warn:
             _open(w, _csv(tmp, POLYS))
@@ -123,7 +123,7 @@ def test_switching_keeps_each_polygons_work():
 
 def test_single_polygon_file_has_no_selector():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _dtm(tmp))
         _open(w, _csv(tmp, POLYS[:1]))
         assert w._aoi_set == [] and not w.aoi_row.isVisibleTo(w)
@@ -133,7 +133,7 @@ def test_single_polygon_file_has_no_selector():
 
 def test_polygons_loaded_before_the_dtm():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _csv(tmp, POLYS[:3]))                            # no DTM yet
         assert w._pending_aoi_set and 'open a DTM' in w.lbl_aoi.text()
         _open(w, _dtm(tmp))
@@ -180,7 +180,7 @@ def test_lines_cropped_and_shared_between_polygons():
     from shapely.geometry import Point
     from ui.main_window import _route_pass_pts
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _dtm(tmp))
         _open(w, _csv(tmp, POLYS[:3]))                           # north, south, east
         lines = _lines_csv(tmp, [
@@ -216,23 +216,26 @@ def test_lines_cropped_and_shared_between_polygons():
         w.close()
 
 
-def test_other_outlines_only_what_is_in_view():
+def test_other_polygons_are_outlined_where_they_are():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _dtm(tmp))
         far = ('remote', 'POLYGON ((1000 1000, 1150 1000, 1150 1150, 1000 1150, 1000 1000))')
         _open(w, _csv(tmp, [POLYS[1], far]))                     # south (active) + remote
-        item = w.mapview._other_aoi_item                          # focused on south
-        assert item is None or not item.childItems(), 'remote is out of view: not drawn'
-        w._render_map(focus=False); _app.processEvents()          # full extent: drawn
-        assert w.mapview._other_aoi_item is not None and w.mapview._other_aoi_item.childItems()
+        m = w.mapview
+        south, remote = ([tuple(c) for c in e['poly'].exterior.coords] for e in w._aoi_set)
+        assert m.in_view(south) and not m.in_view(remote)         # zoomed to south ...
+        r = m._other_aoi_item.childrenBoundingRect()              # ... the other waits where it lies
+        assert r.contains(m._scene(1075, 1075)) and not r.contains(m._scene(300, 300))
+        w._render_map(focus=False); _app.processEvents()          # the whole DTM: both in view
+        assert m.in_view(south) and m.in_view(remote)
         w.close()
 
 
 def test_several_files_at_once():
     from ui.main_window import _route_pass_pts
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         _open(w, _dtm(tmp))
         a = _csv(tmp, POLYS[:2])                                   # named: north, south
         b = os.path.join(tmp, 'east_blocks.csv')                    # no name column
@@ -274,7 +277,7 @@ if __name__ == '__main__':
     for fn in (test_switching_keeps_each_polygons_work, test_single_polygon_file_has_no_selector,
                test_polygons_loaded_before_the_dtm, test_clip_segment,
                test_lines_cropped_and_shared_between_polygons,
-               test_other_outlines_only_what_is_in_view, test_several_files_at_once,
+               test_other_polygons_are_outlined_where_they_are, test_several_files_at_once,
                test_reader_names_and_semicolons):
         try:
             fn(); print(f'PASS  {fn.__name__}')

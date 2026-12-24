@@ -62,7 +62,7 @@ def _plan(w):
 
 
 def test_mode_switches_the_sidebar(win):
-    assert win.btn_compute.text() == 'Plan with Paper C'
+    assert win.btn_compute.text() == 'Plan'
     assert win.gb_paper.isVisible() and not win.gb_flight.isVisible() and not win.gb_scan.isVisible()
     win._set_mode('constant')
     assert win.btn_compute.text() == 'Compute Route'
@@ -97,7 +97,7 @@ def test_plan_runs_off_the_ui_thread_and_is_drawn(win):
     tip = m.hover_tip_text(QPointF((ax + bx) / 2, (ay + by) / 2))
     assert 'Scan 1' in tip and f'{(za + zb) / 2:.0f} m' in tip
     # survives the map being redrawn
-    m.btn_focus.click(); assert m._scan_group is not None
+    m.btn_focus.click(); win._render_map(focus=True); assert m._scan_group is not None
     win._clear_results()
     assert win.paper_plan is None and m._scan_group is None and m._scan_segs == []
 
@@ -116,7 +116,7 @@ def test_cancel_keeps_the_previous_result(win):
     assert time.monotonic() - t < 10 and not win.btn_cancel.isVisible()
     assert win.result is before and win.paper_plan is None
     assert win.mapview.btn_edit.isEnabled() and win.btn_csv.isEnabled()
-    assert win.btn_compute.isEnabled() and win.btn_compute.text() == 'Plan with Paper C'
+    assert win.btn_compute.isEnabled() and win.btn_compute.text() == 'Plan'
     assert 'Density estimate' in win.lbl_summary.text()
 
 
@@ -397,12 +397,15 @@ def test_3d_view(win):
     c = v.centre
     x, y, w = v.project(np.array([c, c + (0, 100, 0), c + (0, 0, 100), c + (100, 0, 0)]))
     assert y[1] < y[0] and y[2] < y[0] and x[3] > x[0] and w[1] > w[0]
-    # fly along the scan: the drone ends where the scan ends
-    d.slider.setValue(1000)
+    # flying the plan moves the drone in 3-D: scan 1 ends where its last piece ends
+    win.flight_bar.show_time(win.flight_bar.strip.blocks[0][1] - 1e-6)
     last = win.paper_plan.plan.scans[0]['pieces'][-1]
-    assert np.allclose(v.marker, [*last['xy'][-1], last['z'][-1]]) and 'above ground' in d.lbl.text()
-    d.cmb.setCurrentIndex(0)
-    assert v.marker is None and not d.slider.isEnabled()
+    assert np.allclose(v.marker, [*last['xy'][-1], last['z'][-1]], atol=0.01)
+    assert 'above ground' in win.flight_bar.lbl.text()
+    win.plan_tree.select(('scan', 1))
+    assert d.cmb.currentData() == 1
+    win.flight_bar.stop()
+    assert v.marker is None
     win._clear_results()
     assert not d.isVisible()
 

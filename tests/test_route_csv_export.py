@@ -61,7 +61,7 @@ def _read_csv(p):
 
 
 def _window(tmp, csv_path, poly=box(100, 100, 900, 900)):
-    w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+    w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
     with mock.patch('ui.main_window.QFileDialog.getOpenFileName',
                     return_value=(_dtm(tmp), '')):
         w._open_dtm()
@@ -217,7 +217,7 @@ def test_line_across_two_polygons_keeps_both_parts():
                                      ['west', 'POLYGON ((100 100, 500 100, 500 900, 100 900, 100 100))'],
                                      ['east', 'POLYGON ((700 100, 1100 100, 1100 900, 700 900, 700 100))']])
         rows = [_row(1, 'LINESTRING (200 500, 1000 500)', 'across both')]
-        w = MainWindow(); w.resize(1400, 900); w.show(); _app.processEvents()
+        w = MainWindow(); w._set_mode('constant'); w.resize(1400, 900); w.show(); _app.processEvents()
         with mock.patch('ui.main_window.QFileDialog.getOpenFileName',
                         return_value=(_dtm(tmp), '')):
             w._open_dtm()

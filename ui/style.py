@@ -88,7 +88,6 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
 QPlainTextEdit:disabled {{ background: #17191d; color: {DISABLED}; border-color: #22262c; }}
 QLineEdit[error="true"], QDoubleSpinBox[error="true"], QSpinBox[error="true"] {{
     border: 1px solid {DANGER}; background: #241716; color: {DANGER_HEAD}; }}
-QComboBox::drop-down {{ border: none; width: 20px; }}
 QComboBox QAbstractItemView {{ background: {PANEL_RAISED}; border: 1px solid {BORDER_CTRL};
     selection-background-color: #2a3d4d; color: {TEXT}; }}
 /* Leave spin arrows to Fusion so they stay visible; just widen the hit target. */
@@ -115,6 +114,15 @@ QToolButton {{ background: #232830; border: 1px solid {BORDER_CTRL}; color: {TEX
     border-radius: 5px; padding: 5px 10px; }}
 QToolButton:hover {{ background: #2a3038; border-color: #465060; color: {TEXT}; }}
 QToolButton:checked {{ background: {ACCENT_PRESS}; color: {ACCENT_TEXT}; border-color: {ACCENT_PRESS}; }}
+QToolButton:disabled {{ background: {PANEL_RAISED}; color: {DISABLED}; border-color: {BORDER}; }}
+
+/* Tabs of the side panel */
+QTabWidget::pane {{ border: none; border-top: 1px solid {BORDER}; }}
+QTabBar {{ background: {PANEL}; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; border: none; border-bottom: 2px solid transparent;
+    padding: 8px 18px; font-weight: 600; }}
+QTabBar::tab:hover {{ color: {TEXT}; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {ACCENT}; }}
 
 /* Disclosure header (collapsible section) — flat, quiet, not a chunky button */
 QToolButton#disclosure {{ background: transparent; border: none; color: {MUTED};

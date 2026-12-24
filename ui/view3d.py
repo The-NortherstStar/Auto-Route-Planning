@@ -9,7 +9,7 @@ from matplotlib import colormaps
 from PySide6.QtCore import QPointF, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget,
+    QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
 )
 
 FINE, COARSE = 130, 55          # terrain tiles along the longer side
@@ -69,7 +69,7 @@ def flight_track(res, scan):
 class View3D(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(420, 300)
+        self.setMinimumSize(260, 160)
         self.setCursor(Qt.OpenHandCursor)
         self.res, self.paths, self.marker = None, [], None
         self.exag, self.colour = 1.0, True
@@ -250,16 +250,12 @@ class View3D(QWidget):
         self._move()
 
 
-class View3DDialog(QDialog):
-    """The 3-D view with its controls: which scan, height stretch, and a slider that flies along
-    the chosen scan."""
+class View3DPanel(QWidget):
+    """The 3-D view with its controls: which scan, and how much heights are stretched."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('3-D view')
-        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
-        self.resize(1000, 680)
-        self.res, self._track = None, None
+        self.res = None
         v = QVBoxLayout(self)
         v.setContentsMargins(8, 8, 8, 8)
         bar = QHBoxLayout()
@@ -273,23 +269,15 @@ class View3DDialog(QDialog):
         self.sp_exag.setPrefix('× ')
         self.sp_exag.valueChanged.connect(self._stretch)
         self.view = View3D()
-        self.chk_drone = QCheckBox('Drone')
-        self.chk_drone.setChecked(True)
-        self.chk_drone.toggled.connect(lambda _on: self._fly(self.slider.value()))
-        for w in (QLabel('Show'), self.cmb, QLabel('Height'), self.sp_exag, self.chk_drone):
+        for w in (QLabel('Show'), self.cmb, QLabel('Height'), self.sp_exag):
             bar.addWidget(w)
         bar.addStretch(1)
         hint = QLabel('Drag: turn · right-drag: move · wheel: zoom')
         hint.setStyleSheet('color:#8b96a3;')
+        hint.setMinimumWidth(10)
         bar.addWidget(hint)
         v.addLayout(bar)
         v.addWidget(self.view, 1)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, 1000)
-        self.slider.valueChanged.connect(self._fly)
-        self.lbl = QLabel()
-        v.addWidget(self.slider)
-        v.addWidget(self.lbl)
 
     def set_plan(self, res, scan=None):
         """Show a plan; scan = index of the scan to start with, None = all."""
@@ -304,28 +292,13 @@ class View3DDialog(QDialog):
         self._pick()
 
     def _pick(self, *_):
-        scan = self.cmb.currentData()
-        self.view.set_plan(self.res, scan)
-        self._track = None if scan is None else flight_track(self.res, scan)
-        self.slider.setEnabled(scan is not None)
-        self._fly(self.slider.value())
+        self.view.set_plan(self.res, self.cmb.currentData())
 
     def _stretch(self, k):
         self.view.exag = k
         self.view.update()
 
-    def _fly(self, at):
-        if self._track is None:
-            self.view.marker = None
-            self.lbl.setText('Choose one scan to fly along it.')
-        else:
-            t, xyz, line = self._track
-            now = t[-1] * at / 1000
-            m = np.array([np.interp(now, t, xyz[:, k]) for k in range(3)])
-            self.view.marker = m if self.chk_drone.isChecked() else None
-            i = min(int(np.searchsorted(t, now)), len(t) - 1)
-            g = float(self.res.plan.T.h(np.array(m[0]), np.array(m[1])))
-            where = f'line {line[i]}' if line[i] else 'turn'
-            self.lbl.setText(f'{int(now // 60)}:{int(now % 60):02d} · {where} · altitude {m[2]:.0f} m · '
-                             f'{m[2] - g:.0f} m above ground')
+    def show_drone(self, at):
+        """Mark the drone at (x, y, altitude), local metres; None = hide it."""
+        self.view.marker = at
         self.view.update()

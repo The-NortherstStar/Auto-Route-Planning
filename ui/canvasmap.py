@@ -1,10 +1,9 @@
-"""Native Qt map canvas (offline) — replaces the Leaflet/QWebEngine map.
+"""Native Qt map canvas (offline).
 
-The DTM is rendered as a shaded-relief image in a QGraphicsView; the scene
-coordinate system IS the DTM's pixel grid, so screen ↔ lon/lat is just the
-raster transform. Pan (drag), zoom (wheel), and draw the AOI polygon by
-clicking. The route and under-density cells are drawn as overlays. No internet,
-no web engine — everything renders from the local DTM, so it works air-gapped.
+The scene coordinate system is the pixel grid of the DTM's whole-extent overview, so screen <->
+map coordinates is just the raster transform. The terrain picture sharpens as you zoom in
+(terrain_layer). Drag moves the map in every mode; a click without a drag uses the chosen tool, or
+picks the line or ground cell there. No internet, no web engine.
 """
 import math
 
@@ -12,34 +11,23 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib import colors as mcolors
 
-from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QRect, QEvent
+from PySide6.QtCore import Qt, Signal, QPointF, QRectF, QRect, QEvent, QTimer
 from PySide6.QtGui import (
-    QImage, QPixmap, QPainter, QPen, QColor, QBrush, QPolygonF, QCursor,
+    QImage, QPixmap, QPainter, QPen, QColor, QBrush, QCursor, QTransform,
 )
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QGraphicsView, QGraphicsScene,
+    QWidget, QVBoxLayout, QHBoxLayout, QGraphicsView, QGraphicsScene,
     QGraphicsPixmapItem, QGraphicsEllipseItem, QGraphicsPathItem,
-    QGraphicsPolygonItem, QToolButton, QLabel, QGraphicsItemGroup, QToolTip,
-    QMenu, QGraphicsSimpleTextItem, QGraphicsRectItem,
+    QToolButton, QLabel, QGraphicsItemGroup, QToolTip, QComboBox, QScrollArea,
+    QMenu, QGraphicsSimpleTextItem, QGraphicsRectItem, QSizePolicy,
 )
 from PySide6.QtGui import QPainterPath
-try:
-    from .flowlayout import FlowLayout
-except ImportError:                                   # standalone import fallback
-    from flowlayout import FlowLayout
-try:
-    from .curve_edit import CurveEditMixin
-except ImportError:
-    from curve_edit import CurveEditMixin
+from .cell_view import CellViewMixin
+from .curve_edit import CurveEditMixin
+from .polygon_edit import PolygonEditMixin
+from .terrain_layer import TerrainLayer
 
 _LAT_M = 111139.0
-
-# Display budget (cells) for a focused AOI window (Load AOI .wkt). Larger than the
-# whole-extent budget: a focused region is bounded, so we can afford to show it at (near)
-# native resolution. A 3 km² AOI at 0.5 m (~12M cells, +margin) lands under this, so it
-# renders native. Beyond it the region is decimated to fit (still far sharper than the
-# whole-extent view).
-_FOCUS_DISP_CELLS = 16_000_000
 
 # Under-density overlay palette, keyed by the estimator's failure CAUSE. Shared
 # with the summary legend so map colours and text agree. (hex, alpha).
@@ -76,35 +64,24 @@ def _point_seg_dist(px, py, ax, ay, bx, by):
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-# ----------------------------------------------------------------- imagery
-def _shaded_relief(arr, nodata):
-    a = np.asarray(arr, dtype=float)
-    if nodata is not None:
-        a = np.where(a == nodata, np.nan, a)
-    finite = np.isfinite(a)
-    fill = np.nanmin(a[finite]) if finite.any() else 0.0
-    af = np.where(finite, a, fill)
-    zmin, zmax = float(af.min()), float(af.max())
-    norm = (af - zmin) / max(zmax - zmin, 1e-9)
-    rgb = plt.get_cmap('gist_earth')(norm)[..., :3]
-    # Hillshade = surface-normal · sun direction. gradient gives dy per row (south,
-    # since row increases downward) and dx per col (east). North is up-screen = -row,
-    # so the outward surface normal in (East, North, Up) is (-dx, +dy, 1). Lighting
-    # it with the sun at azimuth 315° (NW), 45° elevation. Using the raw dot product
-    # (not an aspect angle) avoids the sign/quadrant slips that invert the relief.
-    dy, dx = np.gradient(af)
-    az, alt = np.radians(315), np.radians(45)
-    lx, ly, lz = np.cos(alt) * np.sin(az), np.cos(alt) * np.cos(az), np.sin(alt)
-    hs = (-dx * lx + dy * ly + lz) / np.sqrt(dx * dx + dy * dy + 1.0)
-    hs = np.clip(hs, 0, 1)[..., None]
-    out = np.clip(rgb * (0.45 + 0.55 * hs), 0, 1)
-    return np.ascontiguousarray((out * 255).astype(np.uint8))
-
-
-
-
 class _View(QGraphicsView):
-    """QGraphicsView with wheel-zoom and click-to-draw, delegating to the owner."""
+    """The map's viewport: drag to move, wheel to zoom; clicks and drags of things go to the
+    owner."""
+    CLICK_PX = 4                                     # a press that moves less is a click
+
+    def __init__(self, scene, owner):
+        super().__init__(scene)
+        self._owner = owner
+        self._press = None                           # (where, button) of a press not yet a drag
+        self._pan = None                             # last position while moving the map
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setDragMode(QGraphicsView.NoDrag)       # moving the map is done here, in every mode
+        self.setTransformationAnchor(QGraphicsView.NoAnchor)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMouseTracking(True)
+
     def viewportEvent(self, e):
         # When the mouse rests, Qt sends a ToolTip event; the scene answers with the
         # hovered ITEM's tooltip and - our dots and lines have none - would HIDE the
@@ -116,77 +93,129 @@ class _View(QGraphicsView):
                 return True
         return super().viewportEvent(e)
 
-    def __init__(self, scene, owner):
-        super().__init__(scene)
-        self._owner = owner
-        self.setRenderHint(QPainter.Antialiasing)
-        self.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setMouseTracking(True)
-
     def leaveEvent(self, e):
-        self._owner._set_coord('')                   # cursor left the map: hide readout
+        self._owner.leave_hover()                    # cursor left the map: hide readouts
         super().leaveEvent(e)
 
-    def wheelEvent(self, e):
-        factor = 1.25 if e.angleDelta().y() > 0 else 0.8
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._owner._place_overlays()
+        self._owner._view_changed()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self._owner._view_changed()
+
+    # ---- zoom
+    def _limits(self):
+        """Smallest and largest zoom: the whole DTM at a third of the window, 80 pixels a metre."""
+        r, v = self.scene().sceneRect(), self.viewport().rect()
+        whole = min(v.width() / max(r.width(), 1), v.height() / max(r.height(), 1))
+        return whole / 3, max(80 * self._owner._pixel_m(), whole)
+
+    def zoom_by(self, factor, at):
+        """Zoom around the viewport position `at`, which stays where it is."""
+        if self._owner.dtm is None:
+            return
+        lo, hi = self._limits()
+        now = self._owner.zoom()
+        factor = min(hi, max(lo, now * factor)) / now
+        before = self.mapToScene(at)
         self.scale(factor, factor)
+        d = self.mapToScene(at) - before
+        self.translate(d.x(), d.y())
+        self._owner._view_changed()
 
+    def show_rect(self, r):
+        """Fit scene rect r into the window, within the zoom limits."""
+        if r.width() <= 0 or r.height() <= 0:
+            return
+        lo, hi = self._limits()
+        v = self.viewport().rect()
+        k = min(hi, max(lo, min(v.width() / r.width(), v.height() / r.height())))
+        self.setTransform(QTransform.fromScale(k, k))
+        self.centerOn(r.center())
+        self._owner._view_changed()
+
+    def wheelEvent(self, e):
+        steps = e.angleDelta().y() / 120
+        if steps:
+            self.zoom_by(1.25 ** max(-3.0, min(3.0, steps)), e.position().toPoint())
+        e.accept()
+
+    # ---- mouse
     def mousePressEvent(self, e):
+        o, at = self._owner, e.position().toPoint()
+        sp = self.mapToScene(at)
         if e.button() == Qt.RightButton:             # right-click a point: its menu (any mode)
-            k = self._owner.point_index_at(self.mapToScene(e.position().toPoint()))
+            k = o.point_index_at(sp)
             if k is not None:
-                self._owner.show_point_menu(k, e.globalPosition().toPoint())
-                e.accept(); return
-        if self._owner.picking_home and e.button() == Qt.LeftButton:
-            self._owner.pick_home(False)
-            self._owner.homePicked.emit(self._owner._world(self.mapToScene(e.position().toPoint())))
-            e.accept(); return
-        if self._owner.drawing and e.button() == Qt.LeftButton:
-            self._owner.add_vertex(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        if self._owner.drawing_pass and e.button() == Qt.LeftButton:
-            self._owner.add_pass_vertex(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        if self._owner.adding_point and e.button() == Qt.LeftButton:
-            self._owner.add_point(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        if self._owner.selecting_passes and e.button() == Qt.LeftButton:
-            self._owner.toggle_pass_at(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        if self._owner.editing and e.button() == Qt.LeftButton:
-            if self._owner.edit_press(self.mapToScene(e.position().toPoint())):
-                e.accept(); return
-        super().mousePressEvent(e)
-
-    def mouseDoubleClickEvent(self, e):
-        if self._owner.drawing:
-            self._owner.finish_draw(); e.accept(); return
-        super().mouseDoubleClickEvent(e)
+                o.show_point_menu(k, e.globalPosition().toPoint())
+            elif o.poly_editing and o._corner_at(sp) is not None:
+                o.remove_corner(o._corner_at(sp))
+        elif e.button() == Qt.LeftButton and (
+                o.editing and not o.drawing_pass and not o.picking_home and o.edit_press(sp)
+                or o.poly_editing and not o.picking_home and o.poly_press(sp)):
+            pass                                     # holding a line or a corner
+        elif e.button() in (Qt.LeftButton, Qt.MiddleButton):
+            self._press = (at, e.button())
+        e.accept()
 
     def mouseMoveEvent(self, e):
-        self._owner.on_hover(self.mapToScene(e.position().toPoint()))
-        if self._owner.editing and self._owner.edit_dragging():
-            self._owner.edit_drag_move(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        super().mouseMoveEvent(e)
+        o, at = self._owner, e.position().toPoint()
+        if self._press is not None and self._pan is None and (
+                at - self._press[0]).manhattanLength() > self.CLICK_PX:
+            self._pan = self._press[0]
+            o.leave_hover()
+            self.viewport().setCursor(Qt.ClosedHandCursor)
+        if self._pan is not None:
+            d, self._pan = at - self._pan, at
+            for bar, step in ((self.horizontalScrollBar(), d.x()), (self.verticalScrollBar(), d.y())):
+                bar.setValue(bar.value() - step)
+        elif o.edit_dragging():
+            o.edit_drag_move(self.mapToScene(at))
+        elif o._poly_drag is not None:
+            o.poly_drag_move(self.mapToScene(at))
+        else:
+            o.on_hover(self.mapToScene(at))
+        e.accept()
 
     def mouseReleaseEvent(self, e):
-        if self._owner.editing and self._owner.edit_dragging():
-            self._owner.edit_drag_release(self.mapToScene(e.position().toPoint()))
-            e.accept(); return
-        super().mouseReleaseEvent(e)
+        o, at = self._owner, e.position().toPoint()
+        press, pan, self._press, self._pan = self._press, self._pan, None, None
+        if pan is not None:
+            self.viewport().unsetCursor()
+            o._sync_cursor()
+        elif press is not None:
+            if press[1] == Qt.LeftButton:
+                o.click(self.mapToScene(at))
+        elif o.edit_dragging():
+            o.edit_drag_release(self.mapToScene(at))
+        elif o._poly_drag is not None:
+            o.poly_drag_release()
+        e.accept()
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._owner.double_click(self.mapToScene(e.position().toPoint()))
+        e.accept()
 
     def keyPressEvent(self, e):
-        if self._owner.editing and e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
-            self._owner._delete_selected_edit(); e.accept(); return
-        super().keyPressEvent(e)
+        if not self._owner.key(e.key()):
+            super().keyPressEvent(e)
 
 
-class CanvasMap(CurveEditMixin, QWidget):
+class CanvasMap(CurveEditMixin, PolygonEditMixin, CellViewMixin, QWidget):
     polygonDrawn = Signal(object)        # emits a GeoJSON Polygon geometry dict
     passDrawn = Signal(object)           # emits ((lon,lat) start, (lon,lat) end) for a new pass
-    focusToggled = Signal(bool)          # Focus/Full toggle: True = focus on the AOI
+    message = Signal(str)                # a short note for the status bar
+    lineClicked = Signal(object)         # key of the scan piece clicked: ('line', scan, piece)
+    cellPicked = Signal(object)          # index of the ground cell clicked, or None
+    colourChanged = Signal(str)          # what the ground is coloured by: 'low', 'all', 'none'
+    homeTool = Signal(bool)              # the Home button
+    undoAsked = Signal()
+    redoAsked = Signal()
+    viewMoved = Signal()                 # the map was moved or zoomed
     passSelectionChanged = Signal(int)   # # of route passes currently selected
     passesConfirmed = Signal()           # operator confirmed the selected passes
     passEditDelete = Signal(object)      # list[int] pass_ids to delete (Edit Route mode)
@@ -202,7 +231,6 @@ class CanvasMap(CurveEditMixin, QWidget):
         super().__init__(parent)
         self.dtm = None
         self._inv = None                 # world -> pixel
-        self._focus_polygon = None       # AOI the map is focused on, or None (full extent)
         self.selecting_passes = False     # route-pass selection mode (Load route .wkt)
         self._route_passes = {}          # pass_id -> {'items','segs','selected'}
         self.editing = False             # Edit Route mode (select / drag / delete passes)
@@ -227,121 +255,280 @@ class CanvasMap(CurveEditMixin, QWidget):
         self._pass_highlight_item = None  # one pass highlighted from the elevation profile
         self._pass_segs = []             # [(ax, ay, bx, by, z)] scene coords, for hover
         self._init_curves()
+        self._init_polygon()
+        self._label_group = None
+        self._init_cells()
+        self._scan_keys = []             # key of each of _scan_segs
+        self._drone = None               # marker of the flight being played
+        self._shape = None               # (rows, columns) of the scene
         self.picking_home = False        # the next click sets the home point
         self._home_item = None
-        self._part_item = None           # density of the part selected in the plan tree
         self._scan_group = None          # Paper C plan: curved lines + turns, coloured by scan
         self._scan_segs = []             # [(ax, ay, bx, by, za, zb, text)] scene coords, for hover
         self.adding_point = False        # 'Add point' tool on: clicks drop a marker
         self._points = []                # [(lon, lat)] dropped points (world coords)
         self._points_group = None        # scene group drawing them
 
-        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
-        barw = QWidget(); barw.setObjectName('mapbar')
-        barw.setStyleSheet('#mapbar { background:#232629; '
-                           'border-bottom:1px solid #383c42; }')
-        # Toolbar that never forces the map (and the window) wide: when the full labels
-        # don't fit in one row the buttons drop to their icons (name kept in the tooltip);
-        # only if even that doesn't fit do they wrap onto a 2nd row.
-        bar = FlowLayout(barw, spacing=6)
-        bar.setContentsMargins(8, 6, 8, 6)
-        self.btn_draw = QToolButton(); self.btn_draw.setText('✎ Draw polygon')
-        self.btn_draw.setCheckable(True); self.btn_draw.clicked.connect(self._toggle_draw)
-        self.btn_draw.setToolTip('Click to add vertices; double-click to close the polygon.')
-        self.btn_pass = QToolButton(); self.btn_pass.setText('✚ Add Pass')
-        self.btn_pass.setCheckable(True); self.btn_pass.setEnabled(False)
-        self.btn_pass.setVisible(False)          # a sub-tool of Edit Route mode
-        self.btn_pass.setToolTip('Add a pass: click its start point, then its end point. '
-                                 'Height is set from the terrain. Stays on for more passes.')
-        self.btn_pass.clicked.connect(self._toggle_pass)
-        self.btn_edit = QToolButton(); self.btn_edit.setText('✎ Edit Route')
-        self.btn_edit.setCheckable(True); self.btn_edit.setEnabled(False)
-        self.btn_edit.setToolTip('Edit the planned route: click a line to select it, drag its '
-                                 'round endpoints to move them, drag the middle of a line to '
-                                 'bend it at a new joint (splits it in two), press Delete to '
-                                 'remove it.')
-        self.btn_edit.clicked.connect(self._toggle_edit)
-        self.btn_del = QToolButton(); self.btn_del.setText('🗑 Delete pass')
-        self.btn_del.setEnabled(False); self.btn_del.setVisible(False)
-        self.btn_del.setToolTip('Delete the selected pass from the route (or press Delete).')
-        self.btn_del.clicked.connect(self._delete_selected_edit)
-        self.btn_point = QToolButton(); self.btn_point.setText('📍 Add point')
-        self.btn_point.setCheckable(True); self.btn_point.setEnabled(False)
-        self.btn_point.setToolTip('Click the map to drop a point. Hover a point to see its '
-                                  'UTM coordinate; right-click it to delete. Stays on for '
-                                  'more points.')
-        self.btn_point.clicked.connect(self._toggle_point)
-        self.btn_fit = QToolButton(); self.btn_fit.setText('⤢ Fit')
-        self.btn_fit.clicked.connect(self._fit)
-        self.btn_focus = QToolButton(); self.btn_focus.setText('◎ polygon')
-        self.btn_focus.setCheckable(True); self.btn_focus.setEnabled(False)
-        self.btn_focus.setToolTip('Zoom the map to the polygon at native resolution; '
-                                  'toggle off to show the full DTM.')
-        self.btn_focus.toggled.connect(self.focusToggled)
-        # Shown only while selecting passes from a loaded route (.wkt).
-        self.btn_all = QToolButton(); self.btn_all.setText('Select all')
-        self.btn_all.setEnabled(False); self.btn_all.setVisible(False)
-        self.btn_all.setToolTip('Select every pass in the loaded route (toggles to Clear all).')
-        self.btn_all.clicked.connect(self._toggle_select_all)
-        self.btn_confirm = QToolButton(); self.btn_confirm.setText('✓ Confirm passes')
-        self.btn_confirm.setEnabled(False); self.btn_confirm.setVisible(False)
-        self.btn_confirm.setToolTip('Run the density estimate on the selected passes.')
-        self.btn_confirm.clicked.connect(self.passesConfirmed)
-        for b in (self.btn_draw, self.btn_edit, self.btn_pass, self.btn_del,
-                  self.btn_point, self.btn_fit, self.btn_focus,
-                  self.btn_all, self.btn_confirm):
-            bar.addWidget(b)
-        v.addWidget(barw)
-        self._bar, self._bar_compact, self._bar_busy = barw, None, False
-        # (button, icon-only text) — the full text and tooltip are remembered
-        self._bar_short = [(self.btn_draw, '✎ Draw'), (self.btn_edit, '✎ Edit'),
-                           (self.btn_pass, '✚ Add'), (self.btn_del, '🗑 Delete'),
-                           (self.btn_point, '📍 Point'), (self.btn_fit, '⤢ Fit'),
-                           (self.btn_focus, '◎ polygon'), (self.btn_confirm, '✓ Confirm')]
-        self._bar_full = {b: (b.text(), b.toolTip()) for b, _ in self._bar_short}
-        barw.installEventFilter(self)
+        row = QHBoxLayout(self); row.setContentsMargins(0, 0, 0, 0); row.setSpacing(0)
+        row.addWidget(self._build_rail())
 
         self.scene = QGraphicsScene(self)
+        self.terrain = TerrainLayer(self.scene, self)
         self.view = _View(self.scene, self)
         self.view.setBackgroundBrush(QColor('#16181b'))
         self.view.setFrameShape(self.view.Shape.NoFrame)
-        v.addWidget(self.view, 1)
-        self.setMinimumWidth(340)              # map stays usable; toolbar wraps to ≤ 2 rows
+        row.addWidget(self.view, 1)
+        self.setMinimumWidth(340)
+        self._settle = QTimer(self)                  # what waits until the map stands still
+        self._settle.setSingleShot(True); self._settle.setInterval(120)
+        self._settle.timeout.connect(self._view_settled)
+
         # cursor coordinate readout: a small overlay in the map's bottom-left corner,
         # shown while the cursor is over the terrain
-        self.lbl_coord = QLabel('', self.view)
-        self.lbl_coord.setStyleSheet('color:#e8eaed; background:rgba(22,24,27,190); '
-                                     'border-radius:4px; padding:3px 8px;')
-        self.lbl_coord.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.lbl_coord.hide()
+        self.lbl_coord = self._overlay_label()
+        self.lbl_hint = self._overlay_label()        # what the chosen tool does, top left
+        self._build_colour_box()
+
+    def _overlay_label(self):
+        lab = QLabel('', self.view)
+        lab.setStyleSheet('color:#e8eaed; background:rgba(22,24,27,215); '
+                          'border-radius:4px; padding:4px 8px;')
+        lab.setAttribute(Qt.WA_TransparentForMouseEvents)
+        lab.hide()
+        return lab
+
+    def _build_colour_box(self):
+        """What the ground is coloured by, top right on the map while a plan is shown."""
+        self.colour_box = QWidget(self.view)
+        self.colour_box.setObjectName('colourBox')
+        self.colour_box.setStyleSheet('#colourBox { background:rgba(22,24,27,215); border-radius:4px; }')
+        v = QVBoxLayout(self.colour_box); v.setContentsMargins(8, 6, 8, 6); v.setSpacing(4)
+        self.cmb_colour = QComboBox()
+        for text, key in (('Low density only', 'low'), ('Density everywhere', 'all'), ('Terrain only', 'none')):
+            self.cmb_colour.addItem(text, key)
+        self.cmb_colour.setToolTip('What the ground is coloured by. Point at a cell to see its density and '
+                                   'why; click to keep it, double-click to zoom to it.')
+        self.cmb_colour.currentIndexChanged.connect(
+            lambda _: (self._sync_legend(), self.colourChanged.emit(self.colour())))
+        self.lbl_legend = QLabel(); self.lbl_legend.setTextFormat(Qt.RichText)
+        v.addWidget(self.cmb_colour); v.addWidget(self.lbl_legend)
+        self._target, self._one_part = 0, False
+        self.colour_box.hide()
+
+    def colour(self):
+        return self.cmb_colour.currentData()
+
+    def show_colour_box(self, on, target=0):
+        self._target = target
+        self.colour_box.setVisible(on)
+        self._sync_legend()
+
+    def set_one_part(self, on):
+        """One scan or line is coloured, by its own density: the legend shows the whole scale."""
+        self._one_part = on
+        self._sync_legend()
+
+    def _sync_legend(self):
+        chip = '<span style="color:%s">■</span> %s'
+        low = chip % ('#d85a14', f'below {self._target:.0f}')
+        high = '&nbsp; ' + chip % ('#78beff', f'{self._target:.0f}') + '&nbsp; ' + chip % ('#153ca0', f'{2 * self._target:.0f}+')
+        self.lbl_legend.setText((low if self.colour() == 'low' and not self._one_part else low + high) + ' pts/m²'
+                                + ('<br>from the selected part alone' if self._one_part else ''))
+        self.lbl_legend.setVisible(self.colour() != 'none')
+        self._place_overlays()
+
+    def _place_overlays(self):
+        if not hasattr(self, 'colour_box'):
+            return                                   # still being built
+        self.colour_box.layout().activate()
+        self.colour_box.adjustSize()
+        self.colour_box.move(self.view.width() - self.colour_box.width() - 10, 10)
+        self.lbl_coord.move(8, self.view.height() - self.lbl_coord.height() - 8)
+        if not self.lbl_hint.text():
+            return
+        self.lbl_hint.setWordWrap(True)
+        room = self.view.width() - 20 - (self.colour_box.width() + 10 if self.colour_box.isVisibleTo(self.view) else 0)
+        want = self.lbl_hint.fontMetrics().horizontalAdvance(self.lbl_hint.text()) + 22
+        w = max(120, min(want, room))
+        self.lbl_hint.setFixedSize(w, self.lbl_hint.heightForWidth(w))
+        self.lbl_hint.move(10, 10)
+
+    # ----------------------------------------------------------- tools
+    def _build_rail(self):
+        """The tools, in a column left of the map. Buttons that only make sense inside a tool show
+        while it is on. The column shortens its buttons, then scrolls, when the window is low."""
+        def tool(glyph, name, tip, slot, check=False, on=True, shown=True):
+            b = QToolButton(); b.setText(f'{glyph}\n{name}'); b.setToolTip(f'<b>{name}</b><br>{tip}')
+            b.setCheckable(check); b.setEnabled(on); b.setVisible(shown)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(slot if check else lambda _=False: slot())
+            self._rail.append((b, f'{glyph}\n{name}', name))
+            col.addWidget(b)
+            return b
+        inner = QWidget(); inner.setObjectName('rail')
+        inner.setStyleSheet('#rail { background:#1b1d21; } QToolButton { padding:4px 3px; font-size:11px; }')
+        col = QVBoxLayout(inner); col.setContentsMargins(5, 6, 5, 6); col.setSpacing(4)
+        self._rail = []                              # (button, full text, short text)
+        self.btn_draw = tool('▱', 'Polygon', 'Draw the survey polygon, or change the one there is: drag a corner to '
+                             'move it, click an edge to add one, right-click a corner to remove it.',
+                             self._polygon_tool, check=True)
+        self.btn_new = tool('✚', 'New', 'Draw a new polygon. The current one stays until the new one is finished.',
+                            lambda: self._toggle_draw(True), shown=False)
+        self.btn_edit = tool('✎', 'Lines', 'Change the planned lines: click one to select it, drag it to bend it, drag '
+                             'its ends, press Delete to remove it.', self._toggle_edit, check=True, on=False)
+        self.btn_pass = tool('✚', 'Add', 'Add a line: click its start, then its end. Stays on for more.',
+                             self._toggle_pass, check=True, on=False, shown=False)
+        self.btn_del = tool('🗑', 'Delete', 'Remove the selected line (or press Delete).',
+                            self._delete_selected_edit, on=False, shown=False)
+        self.btn_home_tool = tool('H', 'Home', 'Click the take-off point on the map.', self.homeTool.emit, check=True)
+        self.btn_point = tool('📍', 'Point', 'Click the map to drop a point. Point at it to see its UTM coordinate; '
+                              'right-click it to delete it. Stays on for more.', self._toggle_point, check=True, on=False)
+        self.btn_fit = tool('⤢', 'All', 'Zoom out to the whole DTM.', self._fit)
+        self.btn_focus = tool('◎', 'Area', 'Zoom to the polygon.', self.zoom_to_polygon, on=False)
+        self.btn_undo = tool('↶', 'Undo', 'Undo the last change to the lines, or to the polygon while the Polygon tool '
+                             'is on (Ctrl+Z).', self.undoAsked.emit, on=False)
+        self.btn_redo = tool('↷', 'Redo', 'Redo (Ctrl+Y).', self.redoAsked.emit, on=False)
+        # Shown only while selecting passes from a loaded route (.wkt).
+        self.btn_all = tool('☑', 'All lines', 'Select every loaded line, or none.', self._toggle_select_all,
+                            on=False, shown=False)
+        self.btn_confirm = tool('✓', 'Confirm', 'Estimate the density of the selected lines.', self.passesConfirmed.emit,
+                                on=False, shown=False)
+        col.addStretch(1)
+        self.rail = QScrollArea(); self.rail.setWidget(inner); self.rail.setWidgetResizable(True)
+        self.rail.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.rail.setMinimumHeight(60)
+        width = max(b.sizeHint().width() for b, _, _ in self._rail) + 10
+        self.rail.setFixedWidth(width + self.rail.verticalScrollBar().sizeHint().width() // 2)
+        self._rail_short, self._rail_busy = False, False
+        self.rail.installEventFilter(self); inner.installEventFilter(self)
+        return self.rail
 
     # ----------------------------------------------------------- data
-    def _reset_scene(self):
-        self.scene.clear()                           # deletes all items, incl. route passes
-        self._scan_group = None; self._scan_segs = []
-        self._home_item = self._part_item = None; self._forget_curves()
+    def _forget_items(self):
+        """The scene was emptied: forget every item in it."""
+        self.terrain.clear()
+        self._scan_group = None; self._scan_segs = []; self._scan_keys = []
+        self._home_item = self._drone = None; self._forget_curves(); self._forget_cells()
+        self._poly_group = None
+        self._poly, self._poly_sel, self._poly_drag = [], None, None
         self._aoi_item = self._route_group = self._density_item = None
-        self._other_aoi_item = None
-        self._helios_item = None
-        self._pass_highlight_item = None
-        self._verts = []; self._draw_items = []; self._pass_segs = []
+        self._other_aoi_item = self._helios_item = self._pass_highlight_item = None
+        self._verts = []; self._draw_items = []; self._pass_segs = []; self._draw_line = None
         self._pass_anchor = None; self._pass_preview = None
         self._route_passes = {}; self.selecting_passes = False
-        self.btn_confirm.setVisible(False); self.btn_confirm.setEnabled(False)
-        self.btn_all.setVisible(False); self.btn_all.setEnabled(False)
-        self._disp_transform = None; self._inv = None
-        self.drawing_pass = False; self.btn_pass.setChecked(False)
-        self.btn_pass.setEnabled(False); self.btn_pass.setVisible(False)
         self._edit_group = None; self._edit_passes = {}; self._edit_drag = None
-        self._edit_split = None
-        self._edit_route = []; self.editing = False
-        self.btn_edit.setChecked(False); self.btn_edit.setEnabled(False)
-        self.btn_del.setVisible(False); self.btn_del.setEnabled(False)
-        self._points_group = None                    # scene.clear() deleted its items
-        if self.adding_point:                        # leave the tool; restore normal panning
-            self.adding_point = False; self.btn_point.setChecked(False)
-            self.view.setDragMode(QGraphicsView.ScrollHandDrag)
-            self.view.setCursor(Qt.ArrowCursor)
+        self._edit_split = None; self._edit_route = []
+        self._points_group = None
+        self._disp_transform = None; self._inv = None
+
+    def leave_tools(self):
+        """Switch every tool off."""
+        if self.drawing:
+            self._toggle_draw(False)
+        if self.poly_editing:
+            self.edit_polygon(False)
+        if self.editing:
+            self._toggle_edit(False)
+        if self.adding_point:
+            self._toggle_point(False)
+        if self.picking_home:
+            self.pick_home(False)
+        for b in (self.btn_draw, self.btn_edit, self.btn_pass, self.btn_point):
+            b.setChecked(False)
+        self.btn_new.setVisible(False)
+        self._sync_cursor()
+
+    def _sync_cursor(self):
+        """Cursor and hint of the tool in use."""
+        click = self.drawing or self.drawing_pass or self.adding_point or self.picking_home
+        self.view.viewport().setCursor(Qt.CrossCursor if click else Qt.ArrowCursor)
+        hint = ('Click the take-off point.' if self.picking_home else
+                'Click to add corners · double-click or Enter to finish · Backspace removes the last · Esc cancels'
+                if self.drawing else
+                'Drag a corner to move it · click an edge to add one · right-click a corner to remove it'
+                if self.poly_editing else
+                'Click the start of the line, then its end' if self.drawing_pass else
+                'Click a line to select it · drag it to bend it · drag its ends' if self.editing else
+                'Click to drop a point' if self.adding_point else
+                'Click the lines to use, then Confirm' if self.selecting_passes else '')
+        self.lbl_hint.setText(hint)
+        self.lbl_hint.setVisible(bool(hint))
+        self._place_overlays()
+
+    # ----------------------------------------------------------- clicks and keys
+    def click(self, sp):
+        """A left click (no drag) at scene position sp: the tool in use, or pick what is there."""
+        if self.dtm is None or self._inv is None:
+            return
+        if self.picking_home:
+            self.pick_home(False)
+            self.homePicked.emit(self._world(sp))
+        elif self.drawing:
+            self.add_vertex(sp)
+        elif self.drawing_pass:
+            self.add_pass_vertex(sp)
+        elif self.adding_point:
+            self.add_point(sp)
+        elif self.selecting_passes:
+            self.toggle_pass_at(sp)
+        elif not self.poly_editing:
+            k = self._scan_at(sp, 7.0 / self.zoom())
+            if k is not None:
+                self.lineClicked.emit(self._scan_keys[k])
+            elif self.cells is not None:
+                self.pin_cell(self.cell_under(sp))
+
+    def double_click(self, sp):
+        if self.drawing:
+            self.finish_draw()
+        elif not (self.drawing_pass or self.adding_point or self.picking_home or self.selecting_passes
+                  or self.poly_editing):
+            i = self.cell_under(sp)
+            if i is not None:
+                self.pin_cell(i)
+                self.zoom_to_cell(i)
+
+    def key(self, k):
+        """Handle a key; False = not for the map."""
+        delete = k in (Qt.Key_Delete, Qt.Key_Backspace)
+        if self.drawing and k == Qt.Key_Escape:
+            self.btn_draw.setChecked(False); self._polygon_tool(False)
+        elif self.drawing and delete:
+            self.drop_vertex()
+        elif self.drawing and k in (Qt.Key_Return, Qt.Key_Enter):
+            self.finish_draw()
+        elif self.poly_editing and delete:
+            self.remove_corner()
+        elif self.editing and delete:
+            self._delete_selected_edit()
+        elif k == Qt.Key_Escape and self.pinned is not None:
+            self.pin_cell(None)
+        else:
+            return False
+        return True
+
+    def leave_hover(self):
+        self._set_coord('')
+        self._show_tip(None)
+        if self._hovered is not None:
+            self.hover_cell(None)
+
+    # ----------------------------------------------------------- following the view
+    def zoom(self):
+        """Screen pixels per scene unit."""
+        return abs(self.view.transform().m11()) or 1.0
+
+    def _view_changed(self):
+        if self.dtm is not None and self._inv is not None:
+            self._settle.start()
+            self.viewMoved.emit()
+
+    def _view_settled(self):
+        if self.dtm is None or self._inv is None:
+            return
+        self.terrain.look(self.view.mapToScene(self.view.viewport().rect()).boundingRect(),
+                          self.zoom() * self.devicePixelRatioF())
+        self._label_cells()
 
     # ------------------------------------------- loaded route: pass selection
     def show_route_passes(self, passes):
@@ -370,6 +557,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         self.btn_all.setVisible(True)
         self.btn_all.setEnabled(bool(self._route_passes))
         self._sync_all_button()
+        self._sync_cursor()
         self.passSelectionChanged.emit(0)
 
     def _style_pass(self, pid):
@@ -383,8 +571,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         """Toggle the pass nearest the click point (within a few screen pixels)."""
         if not self._route_passes:
             return
-        scale = abs(self.view.transform().m11()) or 1.0
-        tol = 8.0 / scale
+        tol = 8.0 / self.zoom()
         best_pid, best_d = None, tol
         for pid, d in self._route_passes.items():
             for ax, ay, bx, by in d['segs']:
@@ -419,7 +606,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         """Label the toggle for the action it will perform next."""
         all_sel = bool(self._route_passes) and all(
             d['selected'] for d in self._route_passes.values())
-        self.btn_all.setText('Clear all' if all_sel else 'Select all')
+        self.btn_all.setText('☐\nNone' if all_sel else '☑\nAll lines')
 
     def selected_pass_ids(self):
         return [pid for pid, d in self._route_passes.items() if d['selected']]
@@ -431,6 +618,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         self.selecting_passes = False
         self.btn_confirm.setVisible(False); self.btn_confirm.setEnabled(False)
         self.btn_all.setVisible(False); self.btn_all.setEnabled(False)
+        self._sync_cursor()
 
     def _set_coord(self, text):
         """Show `text` in the bottom-left map overlay ('' hides it)."""
@@ -442,106 +630,75 @@ class CanvasMap(CurveEditMixin, QWidget):
         self.lbl_coord.show()
 
     def eventFilter(self, obj, e):
-        if obj is getattr(self, '_bar', None) and e.type() in (QEvent.Resize,
-                                                               QEvent.LayoutRequest):
-            self._fit_bar()
+        if e.type() in (QEvent.Resize, QEvent.LayoutRequest) and obj in (self.rail, self.rail.widget()):
+            self._fit_rail()
         return super().eventFilter(obj, e)
 
-    def _fit_bar(self):
-        """Full button labels if they all fit in one row, else icon-only buttons."""
-        if self._bar_busy:
+    def _fit_rail(self):
+        """Buttons with their symbol, or just their name when they do not all fit."""
+        if self._rail_busy:
             return
-        lay = self._bar.layout()
-        m = lay.contentsMargins()
-        room = self._bar.width() - m.left() - m.right()
-        widths = []
-        for i in range(lay.count()):
-            w = lay.itemAt(i).widget()
-            if w is None or w.isHidden():
-                continue
-            if w in self._bar_full:                  # width with its full label
-                fm = w.fontMetrics()
-                pad = w.sizeHint().width() - fm.horizontalAdvance(w.text())
-                widths.append(fm.horizontalAdvance(self._bar_full[w][0]) + pad)
-            else:
-                widths.append(w.sizeHint().width())
-        need = sum(widths) + lay._spacing * max(len(widths) - 1, 0)
-        compact = need > room
-        if compact == self._bar_compact:
+        shown = [b for b, _, _ in self._rail if not b.isHidden()]
+        fm = self.btn_fit.fontMetrics()
+        pad = self.btn_fit.sizeHint().height() - fm.lineSpacing() * (1 if self._rail_short else 2)
+        need = 12 + sum(pad + 2 * fm.lineSpacing() + 4 for _ in shown)
+        short = need > self.rail.height()
+        if short == self._rail_short:
             return
-        self._bar_busy = True
+        self._rail_busy = True
         try:
-            self._bar_compact = compact
-            for b, short in self._bar_short:
-                full, tip = self._bar_full[b]
-                b.setText(short if compact else full)
-                name = full.split(' ', 1)[-1]
-                b.setToolTip(f'<b>{name}</b><br>{tip}' if compact and tip else
-                             (name if compact else tip))
+            self._rail_short = short
+            for b, full, name in self._rail:
+                b.setText(name if short else full)
         finally:
-            self._bar_busy = False
+            self._rail_busy = False
 
     def set_dtm(self, dtm, dtm_path=None, focus_polygon=None):
+        """Show a DTM: the whole of it, or zoomed to `focus_polygon` (shapely, DTM's CRS), which
+        is drawn first while the rest of a very large file is still being read."""
         if dtm is not self.dtm:
             self._points = []                        # different terrain: old points don't apply
+        self.leave_tools()
+        self.scene.clear()
+        self._forget_items()
         self.dtm = dtm
-        self._focus_polygon = None
-        self._reset_scene()
-        if focus_polygon is not None:
-            # Crop straight to the AOI — reads only that window, skipping the (slow)
-            # whole-extent overview read entirely.
-            self.focus_on(focus_polygon)
-            return
-        # DISPLAY only: a bounded, decimated whole-extent overview (read once). The scene
-        # IS this overview's pixel grid; the full-resolution raster is never rendered, so
-        # a giga-pixel DTM shows and pans like a small one with bounded memory. Planning
-        # still reads native resolution (planning._aoi_native). For a large DTM this read
-        # scans the whole file once — a few seconds at load, then the map is static.
-        self._render_overview(*dtm.overview_array())
-
-    def focus_on(self, polygon, margin_m=250.0):
-        """Render ONLY the DTM window around `polygon` (+ margin) at ~native resolution.
-        For a giga-pixel DTM this shows the relevant area SHARPLY (a bounded region fits
-        the display budget natively) instead of the coarse whole-extent overview. Renders
-        the base layer only; the caller re-applies the AOI + route overlays. `polygon` is
-        a shapely Polygon in the DTM's CRS."""
-        if self.dtm is None:
-            return
-        self._focus_polygon = polygon
-        self._reset_scene()
-        view = self.dtm.read_window(polygon.bounds, margin_m=margin_m)
-        self._render_overview(*view.overview_array(_FOCUS_DISP_CELLS))
-        self._fit()
-
-    def show_full(self):
-        """Render the whole-extent overview (undo a focus). Base layer only; the caller
-        re-applies the AOI + route overlays. The overview is cached on the DTM, so this
-        is instant after the initial load."""
-        if self.dtm is None:
-            return
-        self._focus_polygon = None
-        self._reset_scene()
-        self._render_overview(*self.dtm.overview_array())
-        self._fit()
-
-    def _render_overview(self, disp, disp_t, stride):
-        """Build the static relief pixmap from the display overview and
-        set up the scene coordinate system. Runs on the GUI thread."""
-        self._disp_transform = disp_t
-        self._disp_stride = stride
-        self._inv = ~disp_t
-        self._relief = _shaded_relief(disp, self.dtm.nodata)
-        h, w, _ = self._relief.shape
-        img = QImage(self._relief.data, w, h, 3 * w, QImage.Format_RGB888)
-        self.scene.addItem(QGraphicsPixmapItem(QPixmap.fromImage(img)))
+        self._disp_transform, self._disp_stride, self._shape = dtm.overview_grid()
+        self._inv = ~self._disp_transform
+        h, w = self._shape
         self.scene.setSceneRect(QRectF(0, 0, w, h))
+        self.view.setSceneRect(QRectF(-w, -h, 3 * w, 3 * h))      # room to move past the edges
+        first = None
+        if focus_polygon is not None:
+            first = self._native_box(focus_polygon.bounds)
+        self.terrain.start(dtm, self._pixel_m() / self._disp_stride, first)
         self.btn_point.setEnabled(True)
         self._draw_points()                          # dropped points survive re-renders
-        self._fit()
+        if focus_polygon is not None:
+            self.zoom_to(focus_polygon.exterior.coords)
+        else:
+            self._fit()
+
+    def _native_box(self, bounds, margin=0.3):
+        """Native pixels (c0, r0, c1, r1) covering these bounds with a margin, or None."""
+        x0, y0, x1, y1 = bounds
+        m = margin * max(x1 - x0, y1 - y0)
+        inv = ~self.dtm.transform
+        cs, rs = zip(*(inv * q for q in ((x0 - m, y0 - m), (x1 + m, y1 + m), (x0 - m, y1 + m), (x1 + m, y0 - m))))
+        c0, r0 = max(0, int(min(cs))), max(0, int(min(rs)))
+        c1, r1 = min(self.dtm.width, math.ceil(max(cs))), min(self.dtm.height, math.ceil(max(rs)))
+        return (c0, r0, c1, r1) if c1 > c0 and r1 > r0 else None
 
     def _fit(self):
         if self.dtm is not None:
-            self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+            self.view.show_rect(self.scene.sceneRect())
+
+    def zoom_to_polygon(self):
+        if self._poly:
+            self.zoom_to(self._poly)
+
+    def closeEvent(self, e):
+        self.terrain.close()
+        super().closeEvent(e)
 
     # ----------------------------------------------------------- coords
     def _world(self, sp):
@@ -566,6 +723,8 @@ class CanvasMap(CurveEditMixin, QWidget):
         self._set_coord(f'{fmt_utm(crs, lon, lat)}   ·   {ztxt}')
         if self.drawing_pass:
             self._update_pass_preview(sp)
+        elif self.drawing and self._verts:
+            self._update_draw_line(sp)
         tip = self.hover_tip_text(sp)
         if tip or not self.drawing_pass:             # (pass drawing keeps its own preview)
             self._show_tip(tip)
@@ -576,30 +735,44 @@ class CanvasMap(CurveEditMixin, QWidget):
         k = self.point_index_at(sp)
         if k is not None:                            # hovering a dropped point: its coordinate
             return self._point_text(*self._points[k]) + '\nright-click to delete'
-        if self.drawing_pass or not (self._pass_segs or self._scan_segs):
+        if self.drawing_pass or self.drawing or not (self._pass_segs or self._scan_segs):
             return None
         # hover tolerance: a few screen pixels expressed in scene units
-        scale = abs(self.view.transform().m11()) or 1.0
+        tol = 6.0 / self.zoom()
         if self._scan_segs:
-            return self._scan_tip(sp, 6.0 / scale)
-        best_z, best_d = None, 6.0 / scale
+            tip = self._scan_tip(sp, tol)
+            i = None if tip else self.cell_under(sp)
+            return tip or self.hover_cell(i) if self.cells is not None else tip
+        best_z, best_d = None, tol
         for ax, ay, bx, by, z in self._pass_segs:
             d = _point_seg_dist(sp.x(), sp.y(), ax, ay, bx, by)
             if d <= best_d:
                 best_d, best_z = d, z
         return f'Pass altitude: {best_z:.0f} m' if best_z is not None else None
 
+    def _scan_at(self, sp, tol):
+        """Index into _scan_segs of the piece of flight under sp, or None."""
+        if not self._scan_segs:
+            return None
+        ax, ay, bx, by = self._scan_xy.T
+        dx, dy = bx - ax, by - ay
+        n = np.maximum(dx * dx + dy * dy, 1e-12)
+        t = np.clip(((sp.x() - ax) * dx + (sp.y() - ay) * dy) / n, 0, 1)
+        d = np.hypot(sp.x() - ax - t * dx, sp.y() - ay - t * dy)
+        k = int(np.argmin(d))
+        return k if d[k] <= tol else None
+
     def _scan_tip(self, sp, tol):
         """Scan, line, speed and altitude of the Paper C line under the cursor, or None."""
-        best, text = tol, None
-        for ax, ay, bx, by, za, zb, name in self._scan_segs:
-            d = _point_seg_dist(sp.x(), sp.y(), ax, ay, bx, by)
-            if d <= best:
-                L2 = (bx - ax) ** 2 + (by - ay) ** 2
-                t = ((sp.x() - ax) * (bx - ax) + (sp.y() - ay) * (by - ay)) / L2 if L2 else 0.0
-                z = za + (zb - za) * min(1.0, max(0.0, t))
-                best, text = d, f'{name}\nAltitude: {z:.0f} m'
-        return text
+        k = self._scan_at(sp, tol)
+        if k is None:
+            return None
+        if self._hovered is not None:
+            self.hover_cell(None)
+        ax, ay, bx, by, za, zb, name = self._scan_segs[k]
+        n = (bx - ax) ** 2 + (by - ay) ** 2
+        t = ((sp.x() - ax) * (bx - ax) + (sp.y() - ay) * (by - ay)) / n if n else 0.0
+        return f'{name}\nAltitude: {za + (zb - za) * min(1.0, max(0.0, t)):.0f} m'
 
     def _show_tip(self, text):
         """Show `text` at the cursor for _TIP_MS (moving off hides it), or hide."""
@@ -609,29 +782,49 @@ class CanvasMap(CurveEditMixin, QWidget):
             QToolTip.hideText()
 
     # ----------------------------------------------------------- drawing
-    def _toggle_draw(self, on):
-        if on and self.adding_point:                # tools are exclusive
-            self.btn_point.setChecked(False); self._toggle_point(False)
-        self.drawing = on
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+    def _polygon_tool(self, on):
+        """The Polygon button: change the polygon there is, or draw one when there is none."""
         if on:
-            if self.drawing_pass:                       # AOI and pass draw are exclusive
-                self.btn_pass.setChecked(False); self._toggle_pass(False)
-            if self.editing:
-                self.btn_edit.setChecked(False); self._toggle_edit(False)
-            self.clear_aoi()
+            self._leave_others('draw')
+        if self.drawing and not on:
+            self._toggle_draw(False)
+        if on and not self._poly:
+            self._toggle_draw(True)
+        else:
+            self.edit_polygon(on)
+        self.btn_new.setVisible(self.btn_draw.isChecked() and bool(self._poly))
+        self._sync_cursor()
+
+    def _leave_others(self, keep):
+        """Tools are exclusive: switch the others off."""
+        for name, on, button, off in (
+                ('draw', self.drawing or self.poly_editing, self.btn_draw, self._polygon_tool),
+                ('edit', self.editing, self.btn_edit, self._toggle_edit),
+                ('point', self.adding_point, self.btn_point, self._toggle_point)):
+            if on and name != keep:
+                button.setChecked(False); off(False)
+
+    def _toggle_draw(self, on):
+        """Start or stop drawing a new polygon. The current one stays until the new is finished."""
+        if on:
+            self._leave_others('draw')
+            self.edit_polygon(False)
+            self.btn_draw.setChecked(True)
+        self._drop_vertices()
+        self.drawing = on
+        if self._aoi_item is not None:
+            self._aoi_item.setOpacity(0.35 if on else 1.0)
+        self._sync_cursor()
 
     # ----------------------------------------------------------- manual passes
     def _toggle_pass(self, on):
         """The Add Pass sub-tool of Edit Route mode: free two-click pass drawing. Keeps
         edit mode on (they coexist); resets any half-drawn pass."""
         self.drawing_pass = on
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
         self._pass_anchor = None                 # drop any pending start point
         if not on:
             self._clear_pass_temp()
+        self._sync_cursor()
 
     def add_pass_vertex(self, sp):
         """Free two-click draw: 1st click = the pass START, 2nd click = the pass END.
@@ -665,14 +858,10 @@ class CanvasMap(CurveEditMixin, QWidget):
         """'Add point' tool: left-click drops a labelled marker at that coordinate,
         right-click on a marker removes it. Exclusive with polygon drawing and Edit Route;
         stays on for more points."""
-        self.adding_point = on
         if on:
-            if self.drawing:
-                self.btn_draw.setChecked(False); self._toggle_draw(False)
-            if self.editing:
-                self.btn_edit.setChecked(False); self._toggle_edit(False)
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+            self._leave_others('point')
+        self.adding_point = on
+        self._sync_cursor()
 
     def add_point(self, sp):
         """Drop a point at scene position `sp` (stored as world lon/lat)."""
@@ -686,7 +875,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         pixels), or None."""
         if not self._points or self._inv is None:
             return None
-        tol = 10.0 / (abs(self.view.transform().m11()) or 1.0)
+        tol = 10.0 / self.zoom()
         best, best_d = None, tol
         for k, (lon, lat) in enumerate(self._points):
             q = self._scene(lon, lat)
@@ -750,16 +939,12 @@ class CanvasMap(CurveEditMixin, QWidget):
     def _toggle_edit(self, on):
         """Enter/leave Edit Route mode. Add Pass and Delete are sub-tools of this mode,
         shown only while it's on; polygon-drawing is exclusive with it."""
-        if on and self.adding_point:                # tools are exclusive
-            self.btn_point.setChecked(False); self._toggle_point(False)
+        if on:
+            self._leave_others('edit')
         self.editing = on
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.ArrowCursor)
         self.btn_del.setVisible(on)
         self.btn_pass.setVisible(on); self.btn_pass.setEnabled(on)
         if on:
-            if self.btn_draw.isChecked():        # polygon-draw is exclusive with editing
-                self.btn_draw.setChecked(False); self._toggle_draw(False)
             self.view.setFocus()                 # so the Delete key reaches keyPressEvent
             self._build_edit_overlay()
             self._build_curves()
@@ -770,6 +955,7 @@ class CanvasMap(CurveEditMixin, QWidget):
             self._clear_edit_overlay()
             self._clear_curves()
         self.btn_del.setEnabled(on and (bool(self._selected_edit_pids()) or self._curve_sel is not None))
+        self._sync_cursor()
 
     def set_editable_route(self, route):
         """Hand Edit Route mode the current survey passes (endpoint waypoints); rebuilds
@@ -920,7 +1106,7 @@ class CanvasMap(CurveEditMixin, QWidget):
                 h.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations)
                 h.setZValue(26); self.scene.addItem(h); sp_['handle'] = h
             sp_['handle'].setPos(sp)
-            self.view.setCursor(Qt.ClosedHandCursor)
+            self.view.viewport().setCursor(Qt.ClosedHandCursor)
             return
         for pid, idx in (self._edit_drag or []):     # move every endpoint at the joint
             d = self._edit_passes.get(pid)
@@ -938,7 +1124,7 @@ class CanvasMap(CurveEditMixin, QWidget):
         sp_ = self._edit_split
         if sp_ is not None:
             self._edit_split = None
-            self.view.setCursor(Qt.ArrowCursor)
+            self._sync_cursor()
             if sp_['handle'] is not None:
                 self.scene.removeItem(sp_['handle'])
             scale = abs(self.view.transform().m11()) or 1.0
@@ -988,62 +1174,72 @@ class CanvasMap(CurveEditMixin, QWidget):
             self.passEditDelete.emit(list(pids))
 
     def add_vertex(self, sp):
+        if self._verts and math.hypot(sp.x() - self._verts[-1].x(), sp.y() - self._verts[-1].y()) * self.zoom() < 3:
+            return                                   # the second click of a double-click
         self._verts.append(sp)
-        dot = QGraphicsEllipseItem(-3, -3, 6, 6)
+        dot = QGraphicsEllipseItem(-4, -4, 8, 8)
         dot.setPos(sp); dot.setBrush(QBrush(QColor('#ff3333')))
-        dot.setPen(QPen(Qt.NoPen))
+        dot.setPen(QPen(Qt.white, 1))
         dot.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations)
+        dot.setZValue(30)
         self.scene.addItem(dot); self._draw_items.append(dot)
-        if len(self._verts) >= 2:
-            path = QPainterPath(self._verts[0])
-            for p in self._verts[1:]:
-                path.lineTo(p)
-            if self._aoi_item is None:
-                self._aoi_item = QGraphicsPathItem()
-                pen = QPen(QColor('#ff3333'), 2); pen.setCosmetic(True)
-                self._aoi_item.setPen(pen)
-                self.scene.addItem(self._aoi_item)
-            self._aoi_item.setPath(path)
+        self._update_draw_line(None)
+
+    def drop_vertex(self):
+        """Take back the last corner."""
+        if self._verts:
+            self._verts.pop()
+            self.scene.removeItem(self._draw_items.pop())
+            self._update_draw_line(None)
+
+    def _update_draw_line(self, sp):
+        """The outline so far, and on to the cursor at sp."""
+        if self._draw_line is None:
+            self._draw_line = QGraphicsPathItem()
+            pen = QPen(QColor('#ff3333'), 2); pen.setCosmetic(True)
+            self._draw_line.setPen(pen); self._draw_line.setZValue(29)
+            self.scene.addItem(self._draw_line)
+        path = QPainterPath()
+        if self._verts:
+            path.moveTo(self._verts[0])
+            for q in self._verts[1:] + ([sp] if sp is not None else []):
+                path.lineTo(q)
+        self._draw_line.setPath(path)
+
+    def _drop_vertices(self):
+        for it in self._draw_items + ([self._draw_line] if self._draw_line is not None else []):
+            self.scene.removeItem(it)
+        self._draw_items, self._verts, self._draw_line = [], [], None
 
     def finish_draw(self):
+        """Close the polygon being drawn; it replaces the one there was."""
         if len(self._verts) < 3:
+            self.message.emit('A polygon needs at least three corners.')
             return
-        coords = []
-        for p in self._verts:
-            lon, lat = self._world(p)
-            coords.append([lon, lat])
-        coords.append(coords[0])
-        # draw the closed polygon
-        for it in self._draw_items:
-            self.scene.removeItem(it)
-        self._draw_items = []
-        if self._aoi_item is not None:
-            self.scene.removeItem(self._aoi_item); self._aoi_item = None
-        poly = QPolygonF([self._verts[i] for i in range(len(self._verts))])
-        self._aoi_item = QGraphicsPolygonItem(poly)
-        pen = QPen(QColor('#ff3333'), 2); pen.setCosmetic(True)
-        self._aoi_item.setPen(pen)
-        self._aoi_item.setBrush(QBrush(QColor(255, 51, 51, 30)))
-        self.scene.addItem(self._aoi_item)
-        self._verts = []
-        self.btn_draw.setChecked(False); self._toggle_draw(False)
-        self.polygonDrawn.emit({'type': 'Polygon', 'coordinates': [coords]})
+        before, self._poly = self._poly, [self._world(q) for q in self._verts]
+        ok, ring = self._polygon_ok(), self._poly
+        self._poly = before
+        if not ok:
+            self.message.emit('The outline crosses itself: remove corners with Backspace, or start again with Esc.')
+            return
+        self._toggle_draw(False)
+        self.btn_draw.setChecked(False)
+        self.btn_new.setVisible(False)
+        self.set_aoi_polygon(ring)
+        self.polygonDrawn.emit({'type': 'Polygon', 'coordinates': [[list(c) for c in ring + ring[:1]]]})
 
     def clear_aoi(self):
-        for it in self._draw_items:
-            self.scene.removeItem(it)
-        self._draw_items = []
+        """Remove the polygon."""
+        self._drop_vertices()
+        self._drop_marks()
         if self._aoi_item is not None:
             self.scene.removeItem(self._aoi_item); self._aoi_item = None
-        self._verts = []
+        self._poly, self._poly_sel, self._poly_drag = [], None, None
 
     def set_other_polygons(self, polys):
         """Faint dashed outlines, each with its name, of the OTHER polygons from a
-        multi-polygon file — so you can see where they are while working on one. Only
-        what lies inside the area the map currently shows is drawn (when focused on one
-        polygon, the far-away ones are left out entirely), and only their real boundary —
-        never the edge of the view. `polys` = [(name, [(x, y), …]), …] in the DTM's CRS;
-        [] clears."""
+        multi-polygon file, as far as they lie on the DTM - so you can see where they are
+        while working on one. `polys` = [(name, [(x, y), …]), …] in the DTM's CRS; [] clears."""
         if self._other_aoi_item is not None:
             self.scene.removeItem(self._other_aoi_item); self._other_aoi_item = None
         if self.dtm is None or self._inv is None or not polys:
@@ -1089,53 +1285,19 @@ class CanvasMap(CurveEditMixin, QWidget):
         self.scene.addItem(grp)
         self._other_aoi_item = grp
 
-    def set_aoi_polygon(self, coords):
-        """Draw an AOI from externally-supplied [lon, lat] vertices (manual entry),
-        replacing any current AOI. Requires a loaded DTM for the coordinate frame."""
-        if self.dtm is None or not coords:
-            return
-        self.clear_aoi()
-        pts = [self._scene(lon, lat) for lon, lat in coords]
-        self._aoi_item = QGraphicsPolygonItem(QPolygonF(pts))
-        pen = QPen(QColor('#ff3333'), 2); pen.setCosmetic(True)
-        self._aoi_item.setPen(pen)
-        self._aoi_item.setBrush(QBrush(QColor(255, 51, 51, 30)))
-        self.scene.addItem(self._aoi_item)
-
     def clear(self):
         """Full reset to the empty state (used when the DTM is cleared)."""
+        self.leave_tools()
+        self.set_cells(None)
         self.scene.clear()
-        self._scan_group = None; self._scan_segs = []
-        self._home_item = self._part_item = None; self._forget_curves()
-        self._points = []; self._points_group = None
-        self.adding_point = False
-        self.btn_point.setChecked(False); self.btn_point.setEnabled(False)
-        self.dtm = None; self._inv = None; self._disp_transform = None
-        self._set_coord('')
-        self._focus_polygon = None
-        self._route_passes = {}; self.selecting_passes = False
-        self.btn_confirm.setVisible(False); self.btn_confirm.setEnabled(False)
-        self.btn_all.setVisible(False); self.btn_all.setEnabled(False)
-        self._aoi_item = self._route_group = self._density_item = None
-        self._other_aoi_item = None
-        self._helios_item = None
-        self._pass_highlight_item = None
-        self._verts = []; self._draw_items = []; self._pass_segs = []
-        self._pass_anchor = None; self._pass_preview = None
-        self.drawing = False; self.drawing_pass = False; self.editing = False
-        self.btn_draw.setChecked(False)
-        self.btn_pass.setChecked(False); self.btn_pass.setEnabled(False)
-        self.btn_pass.setVisible(False)
-        self.btn_edit.setChecked(False); self.btn_edit.setEnabled(False)
-        self.btn_del.setVisible(False)
-        self._edit_group = None; self._edit_passes = {}; self._edit_drag = None
-        self._edit_split = None
-        self._edit_route = []
-        self.btn_focus.blockSignals(True)
-        self.btn_focus.setChecked(False); self.btn_focus.setEnabled(False)
-        self.btn_focus.blockSignals(False)
-        self.view.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.ArrowCursor)
+        self._forget_items()
+        self._points = []
+        self.dtm = None
+        for b in (self.btn_point, self.btn_pass, self.btn_edit, self.btn_focus, self.btn_all, self.btn_confirm):
+            b.setEnabled(False)
+        for b in (self.btn_all, self.btn_confirm):
+            b.setVisible(False)
+        self.show_colour_box(False)
         self._set_coord('')
 
     # ----------------------------------------------------------- overlays
@@ -1195,7 +1357,8 @@ class CanvasMap(CurveEditMixin, QWidget):
     def _clear_scans(self):
         if self._scan_group is not None:
             self.scene.removeItem(self._scan_group); self._scan_group = None
-        self._scan_segs = []
+        self._scan_segs = []; self._scan_keys = []
+        self.show_drone(None)
 
     def show_scans(self, scans):
         """Draw a Paper C plan: every scan (one flight) in its own colour, its lines solid
@@ -1206,8 +1369,8 @@ class CanvasMap(CurveEditMixin, QWidget):
             return
         grp = QGraphicsItemGroup(); grp.setZValue(6)
         labels = []
-        for s in scans:
-            for q in s['pieces']:
+        for i, s in enumerate(scans):
+            for j, q in enumerate(s['pieces']):
                 pts = [self._scene(x, y) for x, y, _ in q['pts']]
                 path = QPainterPath(pts[0])
                 for b in pts[1:]:
@@ -1225,18 +1388,42 @@ class CanvasMap(CurveEditMixin, QWidget):
                 self._scan_segs += [
                     (a.x(), a.y(), b.x(), b.y(), pa[2], pb[2], q['text'])
                     for a, b, pa, pb in zip(pts, pts[1:], q['pts'], q['pts'][1:])]
+                # a click on a turn means the line before it
+                self._scan_keys += [('line', i, j if line else max(j - 1, 0))] * (len(pts) - 1)
             x, y, _ = s['pieces'][0]['pts'][0]
             labels.append((self._scene(x, y), s))
         for sp, s in labels:                             # above every line
             self._scan_label(grp, sp, str(s['index']), s['color'])
+        self._scan_xy = np.array([q[:4] for q in self._scan_segs], float)
         self.scene.addItem(grp)
         self._scan_group = grp
 
     def pick_home(self, on):
         """Home tool: while on, the next click on the map emits homePicked."""
         self.picking_home = on
-        self.view.setDragMode(QGraphicsView.NoDrag if on else QGraphicsView.ScrollHandDrag)
-        self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
+        self.btn_home_tool.setChecked(on)
+        self._sync_cursor()
+
+    def show_drone(self, xy, text=''):
+        """Mark where the drone is while a flight is played, (x, y) in the DTM's CRS; None = hide."""
+        if xy is None or self._inv is None:
+            if self._drone is not None:
+                self.scene.removeItem(self._drone)
+            self._drone = None
+            return
+        if self._drone is None:
+            self._drone = QGraphicsEllipseItem(-7, -7, 14, 14)
+            self._drone.setBrush(QBrush(QColor('#ffd400'))); self._drone.setPen(QPen(QColor('#16181b'), 2))
+            self._drone.setFlag(QGraphicsEllipseItem.ItemIgnoresTransformations)
+            self._drone.setZValue(35)
+            box = QGraphicsRectItem(self._drone); box.setPos(12, -26)
+            box.setBrush(QBrush(QColor(22, 24, 27, 215))); box.setPen(QPen(Qt.NoPen))
+            lbl = QGraphicsSimpleTextItem(box); lbl.setPos(6, 3); lbl.setBrush(QBrush(QColor('#e8eaed')))
+            self._drone.box, self._drone.lbl = box, lbl
+            self.scene.addItem(self._drone)
+        self._drone.lbl.setText(text)
+        self._drone.box.setRect(self._drone.lbl.boundingRect().adjusted(0, 0, 12, 6))
+        self._drone.setPos(self._scene(*xy))
 
     def show_home(self, xy):
         """Mark the home point (lon, lat); None removes it."""
@@ -1254,35 +1441,6 @@ class CanvasMap(CurveEditMixin, QWidget):
         self.scene.addItem(disc)
         self._home_item = disc
 
-    def show_part_density(self, cells, size_m):
-        """Ground colours for rows of (lon, lat, density / target): orange to red below the target, light
-        to dark blue at and above it. [] removes them."""
-        if self._part_item is not None:
-            self.scene.removeItem(self._part_item); self._part_item = None
-        if not len(cells) or self._inv is None:
-            return
-        h, w, _ = self._relief.shape
-        ov = QImage(w, h, QImage.Format_RGBA8888); ov.fill(0)
-        p = QPainter(ov); p.setPen(QPen(Qt.NoPen))
-        p.setCompositionMode(QPainter.CompositionMode_Source)      # touching cells must not add up
-        half = max(0.5, 0.5 * size_m / self._pixel_m() + 0.05)
-        cells = np.asarray(cells, float)
-        i = self._inv
-        px = i.a * cells[:, 0] + i.b * cells[:, 1] + i.c
-        py = i.d * cells[:, 0] + i.e * cells[:, 1] + i.f
-        for x, y, r in zip(px.tolist(), py.tolist(), cells[:, 2].tolist()):
-            if r < 1:
-                c = QColor(int(198 + 57 * r), int(20 + 150 * r), int(20 - 20 * r), 185)
-            else:
-                k = min(r - 1, 1.0)
-                c = QColor(int(120 - 99 * k), int(190 - 130 * k), int(255 - 95 * k), 125)
-            p.setBrush(QBrush(c))
-            p.drawRect(QRectF(x - half, y - half, 2 * half, 2 * half))
-        p.end()
-        self._part_item = QGraphicsPixmapItem(QPixmap.fromImage(ov))
-        self._part_item.setZValue(5)                 # under the lines
-        self.scene.addItem(self._part_item)
-
     def _scan_label(self, grp, sp, text, hexcolor):
         """A scan's number in a dark disc ringed in its colour; same size at every zoom."""
         disc = QGraphicsEllipseItem(-10, -10, 20, 20)
@@ -1295,61 +1453,43 @@ class CanvasMap(CurveEditMixin, QWidget):
         disc.setPos(sp); grp.addToGroup(disc)
 
     def _paint_cells(self, cells, color_hex, alpha, radius_m, max_pts=20000):
-        """Paint cells (lon,lat) as ground-sized dots onto a transparent overlay
-        image at DTM resolution, returned as a scene item (scales with zoom)."""
-        if len(cells) > max_pts:
-            step = len(cells) / max_pts
-            cells = [cells[int(i * step)] for i in range(max_pts)]
-        h, w, _ = self._relief.shape
-        ov = QImage(w, h, QImage.Format_RGBA8888); ov.fill(0)
-        p = QPainter(ov)
-        col = QColor(color_hex); col.setAlpha(alpha)
-        p.setBrush(QBrush(col)); p.setPen(QPen(Qt.NoPen))
-        rad_px = max(1.0, radius_m / self._pixel_m())
-        for lon, lat in cells:
-            c, r = self._inv * (lon, lat)
-            p.drawEllipse(QPointF(c, r), rad_px, rad_px)
-        p.end()
-        item = QGraphicsPixmapItem(QPixmap.fromImage(ov))
-        self.scene.addItem(item)
-        return item
+        """Paint cells (lon,lat) as ground-sized dots, returned as a scene item."""
+        return self._paint_cell_layers([(cells, color_hex, alpha)], [], radius_m, max_pts)
 
     def _paint_cell_layers(self, layers, thin_cells, radius_m, max_pts=20000):
         """Paint the flat-colour cause layers plus the THIN cells as a density gradient
         onto ONE overlay image. `layers` = [(cells[(lon,lat)], color_hex, alpha), …];
         `thin_cells` = [(lon, lat, frac), …] with frac = density/target in [0,1] — drawn
         via a red→yellow heat map (0 = empty, target = yellow), so the operator sees HOW
-        thin, not just that a cell is thin. Each set is down-sampled to keep it bounded."""
-        h, w, _ = self._relief.shape
-        ov = QImage(w, h, QImage.Format_RGBA8888); ov.fill(0)
-        p = QPainter(ov)
-        p.setPen(QPen(Qt.NoPen))
-        rad_px = max(1.0, radius_m / self._pixel_m())
-
+        thin, not just that a cell is thin. Each set is down-sampled to keep it bounded.
+        The image covers just the cells, finely enough for the dots to stay round."""
         def _sub(cells):
             if len(cells) <= max_pts:
                 return cells
             step = len(cells) / max_pts
             return [cells[int(i * step)] for i in range(max_pts)]
-
+        dots = []                                          # (scene point, colour)
         for cells, color_hex, alpha in layers:
-            if not cells:
-                continue
             col = QColor(color_hex); col.setAlpha(alpha)
+            dots += [(self._scene(lon, lat), col) for lon, lat in _sub(cells)]
+        for lon, lat, frac in _sub(thin_cells):
+            rr, gg, bb, _a = _THIN_CMAP(float(frac))       # 0→red, 1(target)→yellow
+            dots.append((self._scene(lon, lat), QColor(int(rr * 255), int(gg * 255), int(bb * 255), 150)))
+        if not dots:
+            return None
+        rad = max(radius_m / self._pixel_m(), 1e-6)
+        xs, ys = [q.x() for q, _ in dots], [q.y() for q, _ in dots]
+        x0, y0 = min(xs) - rad, min(ys) - rad
+        w, h = max(xs) + rad - x0, max(ys) + rad - y0
+        k = min(4 / rad, 3000 / max(w, h))                 # image pixels per scene unit
+        ov = QImage(int(w * k) + 2, int(h * k) + 2, QImage.Format_RGBA8888); ov.fill(0)
+        p = QPainter(ov); p.setPen(QPen(Qt.NoPen))
+        for q, col in dots:
             p.setBrush(QBrush(col))
-            for lon, lat in _sub(cells):
-                c, r = self._inv * (lon, lat)
-                p.drawEllipse(QPointF(c, r), rad_px, rad_px)
-
-        if thin_cells:
-            for lon, lat, frac in _sub(thin_cells):
-                rr, gg, bb, _a = _THIN_CMAP(float(frac))   # 0→red, 1(target)→yellow
-                p.setBrush(QBrush(QColor(int(rr * 255), int(gg * 255), int(bb * 255), 150)))
-                c, r = self._inv * (lon, lat)
-                p.drawEllipse(QPointF(c, r), rad_px, rad_px)
-
+            p.drawEllipse(QPointF((q.x() - x0) * k, (q.y() - y0) * k), max(1.0, rad * k), max(1.0, rad * k))
         p.end()
         item = QGraphicsPixmapItem(QPixmap.fromImage(ov))
+        item.setTransform(QTransform(1 / k, 0, 0, 1 / k, x0, y0))
         self.scene.addItem(item)
         return item
 
@@ -1384,7 +1524,9 @@ class CanvasMap(CurveEditMixin, QWidget):
         """Remove route + density + HELIOS overlays (keeps the DTM and drawn AOI)."""
         self._clear_scans()
         self.set_editable_curves({})
-        self.show_part_density([], 1.0)
+        self.show_part_density(None)
+        self.set_cells(None)
+        self.show_colour_box(False)
         for attr in ('_route_group', '_density_item', '_helios_item',
                      '_pass_highlight_item'):
             it = getattr(self, attr, None)

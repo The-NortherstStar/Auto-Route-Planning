@@ -1,5 +1,5 @@
-"""The window must fit small / high-scaling screens: the map toolbar wraps instead of
-forcing the window wide, every visible toolbar button stays reachable, and the window is
+"""The window must fit small / high-scaling screens: the top bar wraps instead of
+forcing the window wide, every map tool stays reachable, and the window is
 fitted to the screen's free area on first show (also pulled back if off-screen).
 
 Runs standalone (`python tests/test_window_fits.py`) and under pytest (offscreen Qt).
@@ -18,56 +18,55 @@ _app = QApplication.instance() or QApplication([])
 from ui.main_window import MainWindow, _breakable        # noqa: E402
 
 
-def _toolbar_ok(w):
-    """Every visible toolbar widget lies inside the toolbar and none overlap."""
+def _rail_ok(w):
+    """Every visible tool lies inside the rail, unclipped sideways, and none overlap."""
     m = w.mapview
-    bar = m.btn_draw.parentWidget()
-    items = [b for b in (m.btn_draw, m.btn_edit, m.btn_pass, m.btn_del, m.btn_point, m.btn_fit,
-                         m.btn_focus, m.btn_all, m.btn_confirm) if b.isVisibleTo(w)]
-    inside = all(bar.rect().contains(b.geometry()) for b in items)
+    items = [b for b, _, _ in m._rail if b.isVisibleTo(w)]
+    inner = m.rail.widget()
+    inside = all(inner.rect().contains(b.geometry()) and b.width() >= b.minimumSizeHint().width() for b in items)
     overlap = any(a.geometry().intersects(b.geometry())
                   for i, a in enumerate(items) for b in items[i + 1:])
-    rows = len({b.geometry().y() // 10 for b in items})
-    return inside and not overlap, rows
+    return inside and not overlap and inner.width() <= m.rail.viewport().width()
 
 
 def _floor(w):
-    """Narrowest the window could be: the side panels' minimums plus the widest single
-    toolbar item (font metrics differ per platform, so no fixed pixel number)."""
-    m = w.mapview
-    widest = max(b.sizeHint().width() for b in (m.btn_draw, m.btn_edit, m.btn_pass, m.btn_del,
-                 m.btn_point, m.btn_fit, m.btn_focus, m.btn_all, m.btn_confirm))
-    sp = m.parentWidget()                                 # sidebar | map | results
-    return sum(sp.widget(i).minimumWidth() for i in range(sp.count())) + widest
+    """Narrowest the window could be: the minimums of the map and of the panel beside it."""
+    sp = w.main_split
+    return sum(sp.widget(i).minimumSizeHint().width() for i in range(sp.count()))
 
 
 def test_minimum_width_fits_small_screens():
     w = MainWindow(); w.show(); _app.processEvents()
-    # the toolbar no longer adds up all its buttons into the window's minimum width
+    # neither the tools nor the top bar add up all their buttons into the window's minimum width
     assert w.minimumSizeHint().width() <= _floor(w) + 60, (w.minimumSizeHint(), _floor(w))
+    assert w.minimumSizeHint().width() <= 900
     w.close()
 
 
-def test_toolbar_wraps_and_stays_reachable():
+def test_tools_stay_reachable_in_a_low_window():
     w = MainWindow(); w.show(); _app.processEvents()
     lo = w.minimumSizeHint().width()
-    room = max(w.screen().availableGeometry().width() - 20, lo)   # a real screen caps it
-    wide = min(lo + 900, room)
-    for width in (wide, min(lo + 300, room), lo):
-        w.resize(width, 700); _app.processEvents()
-        assert w.width() == width, (width, w.width())
-        ok, rows = _toolbar_ok(w)
-        assert ok, f'toolbar items clipped/overlapping at {width}px'
-    _, rows_wide = (w.resize(wide, 700), _app.processEvents(), _toolbar_ok(w))[2]
-    bar = w.mapview.btn_draw.parentWidget()
-    if bar.layout().sizeHint().width() <= bar.width():    # room for one row: one row, as before
-        assert rows_wide == 1, rows_wide
     m = w.mapview
-    # Edit Route mode shows extra buttons: still all inside at a narrow width
-    m.btn_edit.setEnabled(True); m.btn_edit.setChecked(True); m._toggle_edit(True)
-    w.resize(lo, 700); _app.processEvents()
-    ok, rows = _toolbar_ok(w)
-    assert ok, rows
+    for edit in (False, True):                             # Lines shows extra buttons
+        m.btn_edit.setEnabled(True); m.btn_edit.setChecked(edit); m._toggle_edit(edit)
+        for height in (780, 600, 420):
+            w.resize(lo, height); _app.processEvents(); _app.processEvents()
+            assert w.width() == lo and _rail_ok(w), (edit, height)
+            # all in sight, or the rail scrolls to them
+            bar = m.rail.verticalScrollBar()
+            assert m.rail.widget().height() <= m.rail.viewport().height() + bar.maximum()
+    w.close()
+
+
+def test_top_bar_wraps():
+    w = MainWindow(); w.show(); _app.processEvents()
+    w.plan_row.setVisible(True); w.aoi_row.setVisible(True)
+    bar = w.btn_compute.parentWidget()
+    for width in (w.minimumSizeHint().width(), 1400):
+        w.resize(width, 700); _app.processEvents(); _app.processEvents()
+        items = [b for b in (w.aoi_row, w.btn_map, w.btn_3d, w.btn_compare, w.plan_row, w.btn_compute)]
+        assert all(bar.rect().contains(b.geometry()) for b in items), width
+        assert not any(a.geometry().intersects(b.geometry()) for i, a in enumerate(items) for b in items[i + 1:])
     w.close()
 
 
@@ -100,7 +99,7 @@ def test_sidebar_never_cuts_off_its_contents():
 
 if __name__ == '__main__':
     ok = True
-    for fn in (test_minimum_width_fits_small_screens, test_toolbar_wraps_and_stays_reachable,
+    for fn in (test_minimum_width_fits_small_screens, test_tools_stay_reachable_in_a_low_window, test_top_bar_wraps,
                test_window_fitted_to_screen, test_sidebar_never_cuts_off_its_contents):
         try:
             fn(); print(f'PASS  {fn.__name__}')

@@ -142,6 +142,7 @@ def run(out_dir=None):
             w._open_dtm()
         app.processEvents()
         assert w.dtm is not None, 'DTM did not open'
+        w._set_mode('constant')
         w._on_polygon_drawn(mapping(box(700100, 3500100, 700450, 3500450)))
         with mock.patch('ui.main_window.QMessageBox.critical') as crit:
             w._compute(); app.processEvents()
@@ -189,7 +190,7 @@ def run(out_dir=None):
         assert len(Q.lines) == len(P.lines)
         # the settings were reset above only for this check: don't store them
         with mock.patch.object(MainWindow, '_save_settings', lambda self: None):
-            w._view3d.close(); w.close()
+            w.close()
         return f'{len(P.lines)} lines, {len(P.scans)} scans, flight files {size:,} bytes, {n} HELIOS++ surveys'
 
     check('GeoTIFF write/read (GDAL)', gdal_write_read)
