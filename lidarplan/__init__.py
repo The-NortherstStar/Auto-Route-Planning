@@ -6,7 +6,8 @@ imported here, with the owner's agreement, as a package of the desktop app. The 
 project's web server, web page, reports and mission-file exports are not included.
 
 Changes made here:
-- terrain comes only from a DTM file, in any CRS rasterio reads (no download);
+- terrain comes from a DTM file, in any CRS rasterio reads. The original's GEDTM30 download is kept
+  in gedtm, which saves such a file;
 - planning can be cancelled and reports progress;
 - density counts only slopes that face the scanner, allows for scan lines fanning out in bends,
   and is measured on the lines as flown;

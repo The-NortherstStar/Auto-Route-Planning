@@ -129,6 +129,15 @@ def run(out_dir=None):
         return (f'scipy {scipy.__version__}, scikit-image {skimage.__version__}, '
                 f'{len(P.lines)} lines, {len(P.scans)} scans')
 
+    def https_ready():
+        # what "Download terrain" needs from the bundle; no connection is made
+        import certifi
+        import rasterio                                            # noqa: F401  (sets the variable)
+        from lidarplan import gedtm                                # noqa: F401
+        bundle = os.environ['GDAL_CURL_CA_BUNDLE']
+        assert os.path.getsize(bundle) > 100_000, bundle
+        return f'certifi {certifi.__version__}'
+
     def gui_compute():
         from unittest import mock
         from PySide6.QtWidgets import QApplication
@@ -200,6 +209,7 @@ def run(out_dir=None):
     check('Chart render (matplotlib)', matplotlib_render)
     check('Density estimate: numba JIT == NumPy', numba_matches_numpy)
     check('Paper C plan (lidarplan, SciPy, scikit-image)', paper_c_plan)
+    check('Terrain download: HTTPS certificates', https_ready)
     check('Main window: open DTM, polygon, Compute', gui_compute)
     check('Main window: Paper C plan, viewer, 3-D, files, edit', gui_paper_c)
 

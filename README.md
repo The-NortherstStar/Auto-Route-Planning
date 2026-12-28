@@ -4,11 +4,15 @@ A drone LiDAR survey route planner that generates lawnmower-pattern flight paths
 from Digital Terrain Model (DTM) data, holding a constant altitude above ground
 level (AGL) across complex terrain, and predicts/validates per-m² point density.
 
-It is a **native Qt desktop application** designed to run offline on a standalone
-machine — no web server, no browser, no internet.
+It is a **native Qt desktop application** — no web server, no browser.
+
+> **Branch `Civilian-Network`.** This is the version for a computer with internet: it can download
+> open terrain (GEDTM30) for the survey area. Everything else is the same as on `Full-Mission-Plan`,
+> the version for the standalone machine, and still works offline from a DTM file.
 
 ## Features
 
+- Open terrain: download the global 30 m bare-earth model GEDTM30 for an area (see [Open terrain](#open-terrain))
 - Native offline map canvas: DTM shaded-relief with pan/zoom; travel over a DTM of any size, sharpened where you look; set the survey polygon by drawing or entering coordinates
 - Constant-altitude planner (Tools menu): terrain-adaptive lawnmower path generation (constant AGL per pass, contour-aligned)
 - Analytical point-density estimate with optional CHM vegetation thinning (the CHM is validated against the DTM before use)
@@ -37,7 +41,7 @@ python desktop.py
 > For a full step-by-step walkthrough (parameters, reading results, HELIOS
 > validation, exports, troubleshooting) see **[USER_GUIDE.md](USER_GUIDE.md)**.
 
-1. **Open DTM**, then draw the survey polygon with the **Polygon** tool, or type or load it. Its corners can be changed at any time.
+1. **Open DTM** or **Download terrain**, then draw the survey polygon with the **Polygon** tool, or type or load it. Its corners can be changed at any time.
 2. Set the density target, height and drone settings in *Setup*, and click **Plan**.
 3. Review it in *Result*: safety, data quality, time, each scan and line, and the density of any ground cell under the cursor.
 4. Change settings or lines, plan again, and **Compare** the versions.
@@ -54,7 +58,21 @@ The `lidarplan/` package is the planner written by
 [TamirHB4](https://github.com/TamirHB4/lidarplan), following the engineering paper it calls
 "Paper C". It was imported here as a package of the app, without its web server and web page;
 `lidarplan/__init__.py` lists what was changed. It plans from the DTM opened in the app, in any
-coordinate system rasterio reads, with no internet.
+coordinate system rasterio reads.
+
+## Open terrain
+
+**Download terrain…** gets the part of [GEDTM30](https://github.com/openlandmap/GEDTM30) v1.2
+(OpenGeoHub) around the polygon, or around a point, from `s3.opengeohub.org`, as Tamir's original
+lidarplan does (`lidarplan/gedtm.py`). It is saved as a GeoTIFF in `%USERPROFILE%\.lidarplan\cache`
+(or `LIDARPLAN_CACHE`) and opened like any DTM.
+
+- The model has 30 m cells; the file has 10 m cells, interpolated. Gullies narrower than about 60 m
+  are smoothed away.
+- Heights are above EGM2008.
+- **Around the Dead Sea it is wrong**: it stops near -320 m, about 100 m above the real shore. The app
+  warns when an area reaches below -300 m.
+- The file declares a scale of 0.1, but its values are already metres. The scale is not applied.
 
 ## Packaging (standalone .exe)
 

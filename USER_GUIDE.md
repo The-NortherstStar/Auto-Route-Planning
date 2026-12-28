@@ -1,7 +1,7 @@
 # User Guide — LiDAR Drone Route Planner
 
 A step-by-step walkthrough for planning a survey, reviewing the plan, and
-exporting it. The app runs fully offline.
+exporting it. Only *Download terrain* needs internet.
 
 ---
 
@@ -21,6 +21,14 @@ the map, the 3-D view and a side-by-side comparison, lists the plans made so far
 
 **Open DTM…** (*Setup*, or the File menu) and pick a GeoTIFF DTM. **Clear** removes it, with the
 polygon and any results.
+
+**Download terrain…** gets the open 30 m model GEDTM30 instead. With a polygon loaded or drawn, it
+takes the area around it and keeps the polygon. Otherwise, type the centre (UTM 36N easting, northing,
+or latitude, longitude) and the side length, up to 30 km. The area is sent to `s3.opengeohub.org`. An
+area downloaded before opens from this computer.
+
+The model smooths narrow gullies and cliffs, and **around the Dead Sea its heights are about 100 m too
+high** (the app warns). Use a better DTM where you have one.
 
 - **Move** by dragging, in every tool, also while drawing. **Zoom** with the wheel. The picture
   sharpens where you stop, on a DTM of any size.
