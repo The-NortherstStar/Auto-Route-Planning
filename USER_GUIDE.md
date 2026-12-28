@@ -7,7 +7,7 @@ exporting it. Only *Download terrain* needs internet.
 
 ## 1. Launch
 
-- **Packaged build:** double-click `LidarRoutePlanner.exe` in the bundle folder.
+- **Packaged build:** double-click `LidarRoutePlannerCivilian.exe` in the bundle folder.
 - **From source:** `python desktop.py`
 
 The window has a **map** with its tools on the left, and a panel on the right with two tabs:

@@ -18,7 +18,7 @@
     inside the repo (already gitignored). Pass a different path to build elsewhere.
 
 .PARAMETER OneFile
-    Produce a single movable dist\LidarRoutePlanner.exe instead of a onedir folder.
+    Produce a single movable dist\LidarRoutePlannerCivilian.exe instead of a onedir folder.
     It self-extracts to a temp dir on each launch (slower startup).
 
 .EXAMPLE
@@ -31,7 +31,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$AppName  = "LidarRoutePlanner"
+$AppName  = "LidarRoutePlannerCivilian"
 $RepoRoot = $PSScriptRoot
 $DistPath = Join-Path $BuildRoot "dist"
 $WorkPath = Join-Path $BuildRoot "build"
@@ -56,8 +56,8 @@ if ($running) {
     Start-Sleep -Milliseconds 500
 }
 
-# 2. PyInstaller build. Onedir (default) -> dist\LidarRoutePlanner\ folder;
-#    -OneFile -> a single dist\LidarRoutePlanner.exe (via RP_ONEFILE in the spec).
+# 2. PyInstaller build. Onedir (default) -> dist\LidarRoutePlannerCivilian\ folder;
+#    -OneFile -> a single dist\LidarRoutePlannerCivilian.exe (via RP_ONEFILE in the spec).
 $mode = if ($OneFile) { "onefile (single .exe)" } else { "onedir (folder)" }
 Info "Building with PyInstaller [$mode] -> $DistPath"
 Push-Location $RepoRoot

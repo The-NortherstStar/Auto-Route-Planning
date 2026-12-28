@@ -277,7 +277,7 @@ def _hr():
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f'LiDAR Drone Route Planner — {__version__}')
+        self.setWindowTitle(f'LiDAR Drone Route Planner (Civilian) — {__version__}')
         self.resize(1280, 820)
 
         self.dtm = None
@@ -693,7 +693,7 @@ class MainWindow(QMainWindow):
         # per-user store (Windows registry HKCU); survives restarts on the air-gapped
         # machine. Only planning PARAMETERS + calibration are persisted, not the DTM/
         # AOI mission state (which belongs to a mission, not to preferences).
-        return QSettings('AutoRoutePlanning', 'RoutePlanner')
+        return QSettings('AutoRoutePlanning', 'RoutePlannerCivilian')
 
     def _save_settings(self):
         s = self._settings()

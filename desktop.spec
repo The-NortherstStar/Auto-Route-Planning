@@ -1,5 +1,5 @@
 # PyInstaller spec for the LiDAR Route Planner desktop app.
-#   pyinstaller desktop.spec      → dist/LidarRoutePlanner/
+#   pyinstaller desktop.spec      → dist/LidarRoutePlannerCivilian/
 #
 # The geo stack (rasterio/GDAL, pyproj/PROJ, shapely/GEOS) ships native data
 # files that must be bundled; collect_all grabs them. src/ is on pathex so the
@@ -49,14 +49,14 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 # Onedir (default) vs onefile. Set RP_ONEFILE=1 (build.ps1 -OneFile) to get a single
-# movable LidarRoutePlanner.exe. Onefile self-extracts to a temp dir on every launch,
+# movable LidarRoutePlannerCivilian.exe. Onefile self-extracts to a temp dir on every launch,
 # so it starts slower and canNOT hold HELIOS (find_helios_binary looks for a helios/
 # folder next to the exe, not inside _MEIPASS) — ship helios/ beside the exe if needed.
 ONEFILE = bool(os.environ.get('RP_ONEFILE'))
 if ONEFILE:
     exe = EXE(
         pyz, a.scripts, a.binaries, a.datas, [],
-        name='LidarRoutePlanner',
+        name='LidarRoutePlannerCivilian',
         console=False,
         icon=ICON,
     )
@@ -64,8 +64,8 @@ else:
     exe = EXE(
         pyz, a.scripts, [],
         exclude_binaries=True,
-        name='LidarRoutePlanner',
+        name='LidarRoutePlannerCivilian',
         console=False,
         icon=ICON,
     )
-    coll = COLLECT(exe, a.binaries, a.datas, name='LidarRoutePlanner')
+    coll = COLLECT(exe, a.binaries, a.datas, name='LidarRoutePlannerCivilian')

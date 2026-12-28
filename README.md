@@ -9,6 +9,7 @@ It is a **native Qt desktop application** — no web server, no browser.
 > **Branch `Civilian-Network`.** This is the version for a computer with internet: it can download
 > open terrain (GEDTM30) for the survey area. Everything else is the same as on `Full-Mission-Plan`,
 > the version for the standalone machine, and still works offline from a DTM file.
+> It has its own program name, install folder and settings, so both can be installed on one computer.
 
 ## Features
 
@@ -88,12 +89,12 @@ file locks), then copies the HELIOS++ install (default `C:\helios_bin`) into the
 bundle as `helios\`. The result —
 
 ```
-C:\route_planner_build\dist\LidarRoutePlanner\
+C:\route_planner_build\dist\LidarRoutePlannerCivilian\
 ```
 
 — is fully self-contained (its own Python, all libraries, and HELIOS): copy that
 one folder to the target machine (same OS + architecture) and run
-`LidarRoutePlanner.exe`. **No Python or dependencies are needed on the target.**
+`LidarRoutePlannerCivilian.exe`. **No Python or dependencies are needed on the target.**
 
 Flags: `-SkipHelios` (exe only), `-HeliosSource <dir>`, `-BuildRoot <dir>`. Drop a
 `assets/app.ico` to brand the executable.
@@ -105,7 +106,7 @@ Every push and PR runs `.github/workflows/ci.yml`:
 1. **Lint**: `ruff` with bug-only rules (undefined names, unused imports, syntax errors).
 2. **Tests**: `pytest` on Windows, twice: with numba and without it (the NumPy fallback).
 3. **Build**: `build.ps1` builds the .exe from the pinned `requirements-lock.txt`, then
-   runs the packaged `LidarRoutePlanner.exe --self-test`.
+   runs the packaged `LidarRoutePlannerCivilian.exe --self-test`.
 4. **Installer**: builds the installer, installs it silently, self-tests the installed app
    and uninstalls it.
 5. **Artifacts**: the tested installer, the tested bundle and the self-test report (log + screenshot) can be
@@ -130,7 +131,7 @@ On the standalone machine, check that the copy is intact with
 `Get-FileHash <file> -Algorithm SHA256`.
 
 To check any build by hand, including on the standalone machine, run
-`LidarRoutePlanner.exe --self-test C:\some\folder`. It writes `selftest.log` and
+`LidarRoutePlannerCivilian.exe --self-test C:\some\folder`. It writes `selftest.log` and
 `selftest.png` there and exits with code 0 if everything works.
 
 Dependencies are pinned in `requirements-lock.txt`. Dependabot proposes monthly updates

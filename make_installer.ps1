@@ -3,7 +3,7 @@
     Compile the LiDAR Route Planner installer (Setup.exe) from the frozen bundle.
 
 .DESCRIPTION
-    Wraps the PyInstaller ONEDIR bundle (dist\LidarRoutePlanner\, from build.ps1) into a
+    Wraps the PyInstaller ONEDIR bundle (dist\LidarRoutePlannerCivilian\, from build.ps1) into a
     single per-user Setup.exe via Inno Setup. No admin needed to install; the target
     machine needs no Python.
 
@@ -12,13 +12,13 @@
       2. Inno Setup 6 is installed (provides ISCC.exe). Air-gapped: copy the Inno Setup
          installer over once and install it, or pass -Iscc <path to ISCC.exe>.
 
-    Output:  dist\installer\LidarRoutePlanner-Setup-<version>.exe
+    Output:  dist\installer\LidarRoutePlannerCivilian-Setup-<version>.exe
 
 .PARAMETER Version
     Version stamped into the installer + filename. Default 1.0.0.
 
 .PARAMETER SourceDir
-    The onedir bundle to package. Default: dist\LidarRoutePlanner (build.ps1 default).
+    The onedir bundle to package. Default: dist\LidarRoutePlannerCivilian (build.ps1 default).
 
 .PARAMETER Iscc
     Full path to ISCC.exe, if it isn't auto-found on PATH or in the usual install dirs.
@@ -29,7 +29,7 @@
 [CmdletBinding()]
 param(
     [string]$Version   = "1.0.0",
-    [string]$SourceDir = (Join-Path $PSScriptRoot "dist\LidarRoutePlanner"),
+    [string]$SourceDir = (Join-Path $PSScriptRoot "dist\LidarRoutePlannerCivilian"),
     [string]$Iscc      = ""
 )
 
@@ -42,9 +42,9 @@ $Iss = Join-Path $PSScriptRoot "installer\LidarRoutePlanner.iss"
 if (-not (Test-Path $Iss)) { Die "Missing $Iss" }
 
 # 1. The frozen bundle must exist and hold the app exe.
-$AppExe = Join-Path $SourceDir "LidarRoutePlanner.exe"
+$AppExe = Join-Path $SourceDir "LidarRoutePlannerCivilian.exe"
 if (-not (Test-Path $AppExe)) {
-    Die "Bundle not found: $AppExe`n       Run .\build.ps1 first (onedir), or pass -SourceDir <folder with LidarRoutePlanner.exe>."
+    Die "Bundle not found: $AppExe`n       Run .\build.ps1 first (onedir), or pass -SourceDir <folder with LidarRoutePlannerCivilian.exe>."
 }
 Ok "Bundling: $SourceDir"
 
@@ -79,7 +79,7 @@ Info "Compiling installer (version $Version)..."
 & $Iscc "/DAppVersion=$Version" "/DSourceDir=$SourceDir" $Iss
 if ($LASTEXITCODE -ne 0) { Die "ISCC failed (exit $LASTEXITCODE)." }
 
-$setup = Join-Path $outDir "LidarRoutePlanner-Setup-$Version.exe"
+$setup = Join-Path $outDir "LidarRoutePlannerCivilian-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { Die "ISCC reported success but $setup is missing." }
 Ok "Installer built:"
 Write-Host "      $setup" -ForegroundColor Green

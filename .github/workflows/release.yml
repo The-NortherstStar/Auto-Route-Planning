@@ -1,7 +1,7 @@
 # Push a tag like v1.2.0  ->  full CI (lint, tests, build, packaged self-test) for that
 # version, then a GitHub Release with:
-#   LidarRoutePlanner-Setup-1.2.0.exe   per-user installer (Inno Setup)
-#   LidarRoutePlanner-1.2.0.zip         the same bundle as a portable folder
+#   LidarRoutePlannerCivilian-Setup-1.2.0.exe   per-user installer (Inno Setup)
+#   LidarRoutePlannerCivilian-1.2.0.zip         the same bundle as a portable folder
 #   OfflineDevKit-1.2.0.zip             wheelhouse + Python installer + repo bundle
 #   SHA256SUMS.txt                      verify the copy on the air-gapped machine:
 #                                         Get-FileHash <file> -Algorithm SHA256
@@ -46,8 +46,8 @@ jobs:
       - name: Get the tested bundle from CI
         uses: actions/download-artifact@v4
         with:
-          name: LidarRoutePlanner-${{ env.VERSION }}
-          path: dist/LidarRoutePlanner
+          name: LidarRoutePlannerCivilian-${{ env.VERSION }}
+          path: dist/LidarRoutePlannerCivilian
 
       - name: Installer (Inno Setup)
         shell: pwsh
@@ -66,8 +66,8 @@ jobs:
         shell: pwsh
         run: |
           $rel = New-Item -ItemType Directory -Force release
-          Copy-Item "dist/installer/LidarRoutePlanner-Setup-$env:VERSION.exe" $rel
-          Compress-Archive dist/LidarRoutePlanner "$rel/LidarRoutePlanner-$env:VERSION.zip"
+          Copy-Item "dist/installer/LidarRoutePlannerCivilian-Setup-$env:VERSION.exe" $rel
+          Compress-Archive dist/LidarRoutePlannerCivilian "$rel/LidarRoutePlannerCivilian-$env:VERSION.zip"
           Compress-Archive "$env:RUNNER_TEMP/OfflineDevKit-$env:VERSION" "$rel/OfflineDevKit-$env:VERSION.zip"
           Get-ChildItem $rel -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"

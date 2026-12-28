@@ -143,7 +143,7 @@ def find_helios_root(binary: Path) -> Path:
 def _bundled_dirs() -> list[Path]:
     """Locations to check for a HELIOS++ shipped INSIDE the app bundle, so a frozen
     onedir build is self-contained: copy the helios install into the dist folder
-    (next to LidarRoutePlanner.exe) as `helios/`. Checked first so the shipped copy
+    (next to LidarRoutePlannerCivilian.exe) as `helios/`. Checked first so the shipped copy
     always wins over whatever happens to be on the host machine."""
     dirs: list[Path] = []
     if getattr(sys, "frozen", False):

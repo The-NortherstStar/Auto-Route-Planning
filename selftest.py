@@ -1,7 +1,7 @@
 """End-to-end self-test of the app — run from source or from the packaged .exe:
 
     python desktop.py --self-test [OUT_DIR]
-    LidarRoutePlanner.exe --self-test [OUT_DIR]
+    LidarRoutePlannerCivilian.exe --self-test [OUT_DIR]
 
 It exercises what pytest can't see in a frozen build: every native library actually
 loads inside the bundle (GDAL, PROJ data, GEOS, the LAZ codec, the numba/LLVM JIT,

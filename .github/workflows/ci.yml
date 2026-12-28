@@ -116,7 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'selftest'
-          $exe = 'dist/LidarRoutePlanner/LidarRoutePlanner.exe'
+          $exe = 'dist/LidarRoutePlannerCivilian/LidarRoutePlannerCivilian.exe'
           $p = Start-Process $exe -ArgumentList '--self-test', "`"$out`"" -PassThru
           if (-not $p.WaitForExit(600000)) { $p.Kill(); throw 'Self-test timed out (10 min).' }
           $log = Get-Content (Join-Path $out 'selftest.log') -Raw -ErrorAction SilentlyContinue
@@ -149,29 +149,29 @@ jobs:
             if (-not $p.WaitForExit($minutes * 60000)) { $p.Kill(); throw "$exe timed out ($minutes min)." }
             if ($p.ExitCode -ne 0) { throw "$exe failed (exit $($p.ExitCode))." }
           }
-          $setup = (Get-ChildItem dist/installer/LidarRoutePlanner-Setup-*.exe).FullName
+          $setup = (Get-ChildItem dist/installer/LidarRoutePlannerCivilian-Setup-*.exe).FullName
           $dir = Join-Path $env:RUNNER_TEMP 'installed app'          # a path with a space, on purpose
           Invoke-Wait $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$dir`"") 10
           $out = Join-Path $env:RUNNER_TEMP 'selftest-installed'
-          try { Invoke-Wait (Join-Path $dir 'LidarRoutePlanner.exe') @('--self-test', "`"$out`"") 15 }
+          try { Invoke-Wait (Join-Path $dir 'LidarRoutePlannerCivilian.exe') @('--self-test', "`"$out`"") 15 }
           finally { Get-Content (Join-Path $out 'selftest.log') -ErrorAction SilentlyContinue }
           Start-Sleep 2
-          $left = @(Get-Process LidarRoutePlanner -ErrorAction SilentlyContinue)
+          $left = @(Get-Process LidarRoutePlannerCivilian -ErrorAction SilentlyContinue)
           if ($left.Count) { throw "$($left.Count) copies of the app are still running after the self-test." }
           Invoke-Wait (Join-Path $dir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 5
           Start-Sleep 5                                               # it finishes from a copy of itself
-          if (Test-Path (Join-Path $dir 'LidarRoutePlanner.exe')) { throw 'Uninstall left the app behind.' }
+          if (Test-Path (Join-Path $dir 'LidarRoutePlannerCivilian.exe')) { throw 'Uninstall left the app behind.' }
 
       - name: Upload the tested installer
         uses: actions/upload-artifact@v4
         with:
-          name: LidarRoutePlanner-Setup-${{ steps.ver.outputs.version }}
+          name: LidarRoutePlannerCivilian-Setup-${{ steps.ver.outputs.version }}
           path: dist/installer/
           retention-days: 30
 
       - name: Upload the tested bundle
         uses: actions/upload-artifact@v4
         with:
-          name: LidarRoutePlanner-${{ steps.ver.outputs.version }}
-          path: dist/LidarRoutePlanner/
+          name: LidarRoutePlannerCivilian-${{ steps.ver.outputs.version }}
+          path: dist/LidarRoutePlannerCivilian/
           retention-days: 30

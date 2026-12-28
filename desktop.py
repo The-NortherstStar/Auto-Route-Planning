@@ -25,7 +25,7 @@ multiprocessing.freeze_support()
 # frozen bundle the modules live in a read-only dir, so without this the kernel would
 # recompile on every launch; here it compiles once ever and reloads from cache.
 _nb_cache = os.path.join(os.environ.get('LOCALAPPDATA', tempfile.gettempdir()),
-                         'LidarRoutePlanner', 'numba_cache')
+                         'LidarRoutePlannerCivilian', 'numba_cache')
 try:
     os.makedirs(_nb_cache, exist_ok=True)
     os.environ.setdefault('NUMBA_CACHE_DIR', _nb_cache)
@@ -128,7 +128,7 @@ def main():
     from ui.main_window import MainWindow
     from ui.style import apply_dark_theme
     app = QApplication(sys.argv)
-    app.setApplicationName('LiDAR Route Planner')
+    app.setApplicationName('LiDAR Route Planner (Civilian)')
     apply_dark_theme(app)
     win = MainWindow()
     win.show()

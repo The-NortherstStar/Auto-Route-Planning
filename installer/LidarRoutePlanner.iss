@@ -1,6 +1,6 @@
 ; Inno Setup script — LiDAR Route Planner (per-user install, no admin required).
 ;
-; Wraps the PyInstaller ONEDIR bundle (dist\LidarRoutePlanner\, produced by build.ps1)
+; Wraps the PyInstaller ONEDIR bundle (dist\LidarRoutePlannerCivilian\, produced by build.ps1)
 ; into a single Setup.exe that installs to %LOCALAPPDATA%\Programs, adds Start-Menu and
 ; (optional) Desktop shortcuts, and registers an uninstaller. The target machine needs
 ; NO Python — the bundle is self-contained.
@@ -10,8 +10,8 @@
 ;     iscc installer\LidarRoutePlanner.iss  ; from the repo root
 ; Override the version / source with:  iscc /DAppVersion=1.2.0 /DSourceDir=<path> ...
 
-#define AppName    "LiDAR Route Planner"
-#define AppExe     "LidarRoutePlanner.exe"
+#define AppName    "LiDAR Route Planner (Civilian)"
+#define AppExe     "LidarRoutePlannerCivilian.exe"
 #define AppPublisher "LiDAR Route Planner"
 #ifndef AppVersion
   #define AppVersion "1.0.0"
@@ -19,25 +19,26 @@
 ; The frozen onedir bundle to package. Absolute path preferred (make_installer.ps1
 ; passes one); the default is relative to this .iss file.
 #ifndef SourceDir
-  #define SourceDir "..\dist\LidarRoutePlanner"
+  #define SourceDir "..\dist\LidarRoutePlannerCivilian"
 #endif
 
 [Setup]
 ; Stable AppId so upgrades replace, and uninstall is tracked (keep this constant).
-AppId={{7C9E6A2D-4B3F-4E8A-9C1D-2F5B8A0E6D14}
+; Not the AppId of the standalone version: the two install side by side.
+AppId={{B0E8CCB5-88F3-47C8-A251-39A418AF2A1B}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 ; Per-user, no elevation. Installs under the user's LocalAppData\Programs.
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\LidarRoutePlanner
+DefaultDirName={localappdata}\Programs\LidarRoutePlannerCivilian
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Output Setup.exe location + name.
 OutputDir=..\dist\installer
-OutputBaseFilename=LidarRoutePlanner-Setup-{#AppVersion}
+OutputBaseFilename=LidarRoutePlannerCivilian-Setup-{#AppVersion}
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName} {#AppVersion}
