@@ -42,7 +42,7 @@ python desktop.py
 > For a full step-by-step walkthrough (parameters, reading results, HELIOS
 > validation, exports, troubleshooting) see **[USER_GUIDE.md](USER_GUIDE.md)**.
 
-1. **Open DTM** or **Download terrain**, then draw the survey polygon with the **Polygon** tool, or type or load it. Its corners can be changed at any time.
+1. **Pick area on map** and draw the survey polygon on a street map, or **Open DTM** and draw it with the **Polygon** tool, or type or load it. Its corners can be changed at any time.
 2. Set the density target, height and drone settings in *Setup*, and click **Plan**.
 3. Review it in *Result*: safety, data quality, time, each scan and line, and the density of any ground cell under the cursor.
 4. Change settings or lines, plan again, and **Compare** the versions.
@@ -63,11 +63,13 @@ coordinate system rasterio reads.
 
 ## Open terrain
 
-**Download terrain…** gets the part of [GEDTM30](https://github.com/openlandmap/GEDTM30) v1.2
-(OpenGeoHub) around the polygon, or around a point, from `s3.opengeohub.org`, as Tamir's original
+**Pick area on map…** shows OpenStreetMap (`ui/tile_map.py`): draw the polygon there, without knowing
+any coordinates. It then gets the part of [GEDTM30](https://github.com/openlandmap/GEDTM30) v1.2
+(OpenGeoHub) around the polygon, or around the middle of the map if none is drawn, from `s3.opengeohub.org`, as Tamir's original
 lidarplan does (`lidarplan/gedtm.py`). It is saved as a GeoTIFF in `%USERPROFILE%\.lidarplan\cache`
 (or `LIDARPLAN_CACHE`) and opened like any DTM.
 
+- The places looked at are sent to `tile.openstreetmap.org`. Map tiles are kept in the same folder.
 - The model has 30 m cells; the file has 10 m cells, interpolated. Gullies narrower than about 60 m
   are smoothed away.
 - Heights are above EGM2008.

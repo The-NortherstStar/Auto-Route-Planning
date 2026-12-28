@@ -25,7 +25,7 @@ from .planning import (PlanParams, compute_plan, load_dtm,
                        _pass_altitude, band_pass_altitudes, band_route_altitudes,
                        _LAT_M)
 from .collapsible import CollapsibleSection
-from .download_terrain import DownloadTerrainDialog, area_around_polygons
+from .download_terrain import DownloadTerrainDialog
 from .flowlayout import FlowLayout
 from .geo import from_utm
 from .paperc import (CellSource, PaperCPlan, PaperCWorker, density_grid, geojson, planning_job,
@@ -332,7 +332,7 @@ class MainWindow(QMainWindow):
         self.btn_cancel.clicked.connect(self._cancel_planning)
         self.btn_cancel.hide()
         self.statusBar().addPermanentWidget(self.btn_cancel)
-        self.statusBar().showMessage('Open a DTM or download terrain to begin.')
+        self.statusBar().showMessage('Pick an area on the map, or open a DTM, to begin.')
 
     def _set_busy(self, on, msg=None):
         """Show/hide the busy bar + wait cursor and repaint so it's visible
@@ -350,7 +350,7 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         self.menu_file = m = self.menuBar().addMenu('&File')
         a_dtm = QAction('Open DTM…', self); a_dtm.triggered.connect(self._open_dtm)
-        a_get = QAction('Download terrain…', self); a_get.triggered.connect(self._download_dtm)
+        a_get = QAction('Pick area on map…', self); a_get.triggered.connect(self._download_dtm)
         a_wkt = QAction('Load polygons (.wkt/.csv, one or more files)…', self)
         a_wkt.triggered.connect(self._load_wkt_aoi)
         a_route = QAction('Load routes (.wkt/.csv, one or more files)…', self)
@@ -527,8 +527,9 @@ class MainWindow(QMainWindow):
         b_dtm = QPushButton('Open DTM…'); b_dtm.clicked.connect(self._open_dtm)
         b_dtm_clear = QPushButton('Clear'); b_dtm_clear.clicked.connect(self._clear_dtm)
         dtm_row.addWidget(b_dtm); dtm_row.addWidget(b_dtm_clear)
-        self.btn_get_dtm = QPushButton('Download terrain…')
-        self.btn_get_dtm.setToolTip('Get the open 30 m terrain model GEDTM30 for an area (needs internet)')
+        self.btn_get_dtm = QPushButton('Pick area on map…')
+        self.btn_get_dtm.setToolTip('Draw the polygon on a street map and get open 30 m terrain (GEDTM30) for it. '
+                                    'Needs internet.')
         self.btn_get_dtm.clicked.connect(self._download_dtm)
         dl.addWidget(self.lbl_dtm); dl.addLayout(dtm_row); dl.addWidget(self.btn_get_dtm)
         v.addWidget(gb_data)
@@ -850,7 +851,7 @@ class MainWindow(QMainWindow):
     def _empty_summary_html(self):
         """A guided placeholder for the results panel before a route exists: the
         three gating steps, with done ones checked and the next one highlighted."""
-        steps = [('Open a DTM or download terrain', self.dtm is not None),
+        steps = [('Pick an area on the map, or open a DTM', self.dtm is not None),
                  ('Draw a survey area', self.drawn_polygon is not None),
                  ('Compute the route', False)]
         cur = next((i for i, (_, done) in enumerate(steps) if not done), len(steps))
@@ -888,22 +889,24 @@ class MainWindow(QMainWindow):
         self._open_dtm_file(path)
 
     def _download_dtm(self):
-        """Get open terrain for the loaded or drawn polygon, or else for an area typed in, and
-        open it. The polygon is kept."""
-        drawn, area = None, None
+        """Draw a polygon on a street map and open the terrain around it. A polygon loaded or
+        drawn before is kept if no new one is drawn."""
+        drawn, polys, crs = None, [], None
         if self._pending_aoi_set:
-            area = area_around_polygons([p for _, p in self._pending_aoi_set])
+            polys = [p for _, p in self._pending_aoi_set]
         elif self._pending_aoi is not None:
-            area = area_around_polygons([self._pending_aoi])
+            polys = [self._pending_aoi]
         elif self.dtm is not None and self.drawn_polygon is not None:
-            drawn = self.drawn_polygon
-            area = area_around_polygons([drawn], self.dtm.src.crs)
-        dlg = DownloadTerrainDialog(area, self)
+            drawn, crs = self.drawn_polygon, self.dtm.src.crs
+            polys = [drawn]
+        dlg = DownloadTerrainDialog(polys, crs, self._settings(), self)
         if dlg.exec() != DownloadTerrainDialog.Accepted:
             return
         if not self._pending_aoi_set and not self._confirm_discard_set():
             return
-        if drawn is not None:
+        if dlg.polygon is not None:
+            self._pending_aoi, self._pending_aoi_set = dlg.polygon, None
+        elif drawn is not None:
             self._pending_aoi = drawn
         if self._open_dtm_file(dlg.path) and gedtm.below_floor(dlg.path):
             QMessageBox.warning(
@@ -993,7 +996,7 @@ class MainWindow(QMainWindow):
         self._clear_results()
         if self.mapview is not None:
             self.mapview.clear()
-        self.statusBar().showMessage('Open a DTM or download terrain to begin.')
+        self.statusBar().showMessage('Pick an area on the map, or open a DTM, to begin.')
 
     def _enter_aoi_coords(self):
         """Set the AOI from manually-typed vertices instead of drawing on the map."""

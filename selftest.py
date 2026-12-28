@@ -130,13 +130,15 @@ def run(out_dir=None):
                 f'{len(P.lines)} lines, {len(P.scans)} scans')
 
     def https_ready():
-        # what "Download terrain" needs from the bundle; no connection is made
+        # what "Pick area on map" needs from the bundle; no connection is made
         import certifi
         import rasterio                                            # noqa: F401  (sets the variable)
         from lidarplan import gedtm                                # noqa: F401
         bundle = os.environ['GDAL_CURL_CA_BUNDLE']
         assert os.path.getsize(bundle) > 100_000, bundle
-        return f'certifi {certifi.__version__}'
+        from PySide6.QtNetwork import QSslSocket
+        assert QSslSocket.supportsSsl(), 'Qt has no TLS: the street map cannot load'
+        return f'certifi {certifi.__version__}, Qt TLS {QSslSocket.activeBackend()}'
 
     def gui_compute():
         from unittest import mock
@@ -209,7 +211,7 @@ def run(out_dir=None):
     check('Chart render (matplotlib)', matplotlib_render)
     check('Density estimate: numba JIT == NumPy', numba_matches_numpy)
     check('Paper C plan (lidarplan, SciPy, scikit-image)', paper_c_plan)
-    check('Terrain download: HTTPS certificates', https_ready)
+    check('Map and terrain download: HTTPS', https_ready)
     check('Main window: open DTM, polygon, Compute', gui_compute)
     check('Main window: Paper C plan, viewer, 3-D, files, edit', gui_paper_c)
 

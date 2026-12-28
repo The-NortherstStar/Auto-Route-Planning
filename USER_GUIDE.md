@@ -1,7 +1,7 @@
 # User Guide — LiDAR Drone Route Planner
 
 A step-by-step walkthrough for planning a survey, reviewing the plan, and
-exporting it. Only *Download terrain* needs internet.
+exporting it. Only *Pick area on map* needs internet.
 
 ---
 
@@ -22,10 +22,18 @@ the map, the 3-D view and a side-by-side comparison, lists the plans made so far
 **Open DTM…** (*Setup*, or the File menu) and pick a GeoTIFF DTM. **Clear** removes it, with the
 polygon and any results.
 
-**Download terrain…** gets the open 30 m model GEDTM30 instead. With a polygon loaded or drawn, it
-takes the area around it and keeps the polygon. Otherwise, type the centre (UTM 36N easting, northing,
-or latitude, longitude) and the side length, up to 30 km. The area is sent to `s3.opengeohub.org`. An
-area downloaded before opens from this computer.
+**Pick area on map…** needs no DTM and no coordinates. It opens a street map (OpenStreetMap):
+
+- Drag to move, wheel to zoom. *Go to* jumps to a place if you do have its coordinates.
+- Click the corners of the survey polygon. Double-click or Enter finishes, Backspace takes the last
+  one back, *Clear* starts over. Drag a corner to move it. The size is shown; at most 6 km².
+- **Get terrain** downloads the open 30 m model GEDTM30 around it and opens it with your polygon, ready
+  to plan. Without a polygon it gets a square around the middle of the map.
+
+A polygon loaded or drawn before is shown dashed, and used unless you draw a new one. The map shows
+only in this window; the main map shows the terrain. The places you look at are sent to
+`tile.openstreetmap.org` and the area to `s3.opengeohub.org`. Terrain downloaded before opens from this
+computer.
 
 The model smooths narrow gullies and cliffs, and **around the Dead Sea its heights are about 100 m too
 high** (the app warns). Use a better DTM where you have one.
